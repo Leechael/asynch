@@ -16,13 +16,19 @@ class Connection:
         user: str = constants.DEFAULT_USER,
         password: str = constants.DEFAULT_PASSWORD,
         host: str = constants.DEFAULT_HOST,
-        port: int = constants.DEFAULT_PORT,
+        port: Optional[int] = None,
         database: str = constants.DEFAULT_DATABASE,
         cursor_cls=Cursor,
         echo: bool = False,
         stack_track: bool = False,
         **kwargs,
     ):
+        if port is None:
+            port = (
+                constants.DEFAULT_SECURE_PORT
+                if not dsn and kwargs.get("secure")
+                else constants.DEFAULT_PORT
+            )
         if dsn:
             config = parse_dsn(dsn)
             # Explicit arguments win over the DSN, but `settings` is a mapping:
