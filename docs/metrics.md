@@ -199,9 +199,11 @@ measurements.
 integer values, independently of the client timing metrics. The driver uses only
 server-streamed query totals (`thread_id = 0`), summing `increment` events and
 keeping the maximum observed value for `gauge` events. Unknown event types are
-ignored. The mapping starts empty for each query and remains empty if the server
-does not send usable events (for example, with `send_profile_events` disabled).
-For streaming results, consume the result to the end to see all reported events.
+ignored. The mapping starts empty for each query, and stays empty if the server
+sends no events (for example, with `send_profile_events` disabled). If a decoded
+profile event block cannot be aggregated, `profile_events` becomes `None` for
+the rest of that query rather than exposing incomplete totals. For streaming
+results, consume the result to the end to see all reported events.
 
 The driver issues no additional query. These are the values reported on the
 wire, not the final `system.query_log.ProfileEvents`: ClickHouse can do work

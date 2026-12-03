@@ -71,7 +71,8 @@ async def _load_result_packets(conn, *packets):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result_mode", ["ordinary", "streaming", "progress"])
-async def test_profile_events_result_demux(result_mode):
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
+async def test_profile_events_result_demux(result_mode, malformed):
     conn = Connection(metrics=False)
     conn.server_info = conn.context.server_info = SimpleNamespace(
         used_revision=constants.CLIENT_REVISION
@@ -80,6 +81,7 @@ async def test_profile_events_result_demux(result_mode):
     conn.force_connect = AsyncMock()
     conn.send_query = AsyncMock()
     conn.send_external_tables = AsyncMock()
+    invalid = (ServerPacket.PROFILE_EVENTS, RowOrientedBlock([("name", "String")], [("bad",)]))
     await _load_result_packets(
         conn,
         (
@@ -96,7 +98,7 @@ async def test_profile_events_result_demux(result_mode):
         ),
         (ServerPacket.PROGRESS, (2, 16, 2, 16, 0, 0, 1)),
         (ServerPacket.DATA, RowOrientedBlock([("number", "UInt64")], [(1,), (2,)])),
-        (ServerPacket.PROFILE_EVENTS, RowOrientedBlock([("name", "String")], [("bad",)])),
+        *([invalid] if malformed else []),
         (
             ServerPacket.PROFILE_EVENTS,
             RowOrientedBlock(
@@ -122,7 +124,8 @@ async def test_profile_events_result_demux(result_mode):
 
     assert rows == [(1,), (2,)]
     assert conn.last_query.progress.rows == 2
-    assert conn.last_query.profile_events == {"SelectedRows": 10, "MemoryTracking": -2}
+    expected = None if malformed else {"SelectedRows": 10, "MemoryTracking": -2}
+    assert conn.last_query.profile_events == expected
     assert conn.last_query.client_timings is None
     conn.send_query.assert_awaited_once()
 
@@ -130,27 +133,33 @@ async def test_profile_events_result_demux(result_mode):
     await _load_result_packets(conn)
     assert await conn.execute("SELECT 1 WHERE 0") == []
     assert conn.last_query.profile_events == {}
-    assert previous_query.profile_events == {"SelectedRows": 10, "MemoryTracking": -2}
+    assert previous_query.profile_events == expected
 
 
-def test_profile_events_ignores_unreadable_blocks_and_malformed_rows():
+@pytest.mark.parametrize(
+    "malformed_row",
+    [
+        None,
+        ("3", 0, "SelectedRows", "increment"),
+        (10, "0", "SelectedRows", "increment"),
+        (20, 0, None, "increment"),
+        (30, 0),
+    ],
+    ids=["unreadable-block", "noninteger-value", "noninteger-thread", "missing-name", "short-row"],
+)
+def test_profile_events_discard_unreliable_totals(malformed_row):
     query = QueryInfo(None)
+    valid = RowOrientedBlock(PROFILE_COLUMNS, [(2, 0, "SelectedRows", "increment")])
+    query.store_profile_events(valid)
+    assert query.profile_events == {"SelectedRows": 2}
+
     unreadable = Mock(columns_with_types=PROFILE_COLUMNS)
-    unreadable.get_rows.side_effect = RuntimeError("unreadable block")
-
+    if malformed_row is None:
+        unreadable.get_rows.side_effect = RuntimeError("unreadable block")
+    else:
+        unreadable.get_rows.return_value = [malformed_row]
     query.store_profile_events(unreadable)
-    query.store_profile_events(
-        RowOrientedBlock(
-            PROFILE_COLUMNS,
-            [
-                (2, 0, "SelectedRows", "increment"),
-                ("3", 0, "SelectedRows", "increment"),
-                (10, "0", "SelectedRows", "increment"),
-                (20, 0, None, "increment"),
-                (30, 0),
-                (5, 0, "SelectedRows", "increment"),
-            ],
-        )
-    )
+    assert query.profile_events is None
 
-    assert query.profile_events == {"SelectedRows": 7}
+    query.store_profile_events(valid)
+    assert query.profile_events is None
