@@ -4,7 +4,7 @@ import asyncio
 import ssl
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import leb128
@@ -349,6 +349,17 @@ async def test_upstream_server_side_params_defer_local_substitution():
         query_id=None,
         params={"value": 1},
     )
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.parametrize("error", [KeyError, OSError], ids=["KeyError", "OSError"])
+def test_client_info_uses_empty_os_user_when_getuser_fails(error):
+    conn = ProtoConnection()
+
+    with patch("asynch.proto.cs.getpass.getuser", side_effect=error):
+        client_info = ClientInfo(conn.client_name, BufferedWriter(), conn.context)
+
+    assert client_info.os_user == ""
 
 
 @pytest.mark.asyncio
