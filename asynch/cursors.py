@@ -253,14 +253,14 @@ class Cursor:
 
         execute = self._connection._connection.execute  # noqa
         settings = execution_options.get("settings", self._settings or {})
+        self._settings = settings
         self._stream_results = execution_options.get("stream_results", self._stream_results)
 
         if self._stream_results:
             execute = self._connection._connection.execute_iter  # noqa
             self._max_row_buffer = execution_options.get("max_block_size", self._max_row_buffer)
-            settings["max_block_size"] = self._max_row_buffer
-
-        self._settings = settings
+            if self._max_row_buffer is not None and self._max_row_buffer > 0:
+                settings = {**(settings or {}), "max_block_size": self._max_row_buffer}
 
         execute_kwargs = {
             "settings": settings,
@@ -333,7 +333,7 @@ class Cursor:
 
         :param stream_results: enable or disable results streaming.
         :param max_row_buffer: specifies the maximum number of rows to buffer
-               at a time.
+               at a time. Use 0 to leave the query's max_block_size unchanged.
         :return: None
         """
         self._stream_results = stream_results
