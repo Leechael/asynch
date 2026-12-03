@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator
 from typing import Optional
 
-from asynch.proto.block import BlockStreamProfileInfo
+from asynch.proto.block import BaseBlock, BlockStreamProfileInfo
 from asynch.proto.progress import Progress
 from asynch.proto.streams.buffered import BufferedReader
 
@@ -205,12 +205,43 @@ class QueryInfo:
         client_timings: Optional[ClientTimings] = None,
     ):
         self.profile_info = BlockStreamProfileInfo(reader)
+        self.profile_events: dict[str, int] = {}
         self.progress = Progress(reader)
         self.elapsed = 0
         self.client_timings = client_timings
 
     def store_profile(self, profile_info):
         self.profile_info = profile_info
+
+    def store_profile_events(self, block: BaseBlock):
+        try:
+            schema = block.columns_with_types
+            columns = {name: i for i, (name, _) in enumerate(schema)}
+            if len(columns) != len(schema):
+                return
+
+            thread_index = columns["thread_id"]
+            name_index = columns["name"]
+            kind_index = columns["type"]
+            value_index = columns["value"]
+            events = self.profile_events
+            for row in block.get_rows():
+                if not isinstance(row, (tuple, list)) or len(row) != len(schema):
+                    continue
+                thread_id = row[thread_index]
+                if type(thread_id) is not int or thread_id != 0:
+                    continue
+
+                name, kind, value = row[name_index], row[kind_index], row[value_index]
+                if not isinstance(name, str) or not name or type(value) is not int:
+                    continue
+                if kind == "increment":
+                    events[name] = events.get(name, 0) + value
+                elif kind == "gauge":
+                    events[name] = max(events.get(name, value), value)
+        except Exception:
+            # Aggregation is best-effort after the protocol has decoded the block.
+            return
 
     def store_progress(self, progress):
         if self.progress:

@@ -914,6 +914,8 @@ class Connection:
                     < constants.DBMS_MIN_REVISION_WITH_COMPRESSED_LOGS_PROFILE_EVENTS_COLUMNS
                 )
             )
+            if self.last_query is not None:
+                self.last_query.store_profile_events(packet.block)
         elif packet_type == ServerPacket.TIMEZONE_UPDATE:
             timezone = await self.reader.read_str()
             if timezone:
