@@ -1,5 +1,5 @@
 import importlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 from asynch.errors import ChecksumDoesntMatchError, UnknownCompressionMethod
 from asynch.proto.protocol import CompressionMethodByte
@@ -47,17 +47,24 @@ class BaseCompressor:
     async def write(self, data: bytearray):
         await self.writer.write_bytes(data)
 
-    async def get_compressed_data(self, extra_header_size: int):
+    def take_buffer(self) -> bytearray:
         data = self.writer.buffer
         self.writer.buffer = bytearray()
+        self.writer.position = 0
+        return data
+
+    async def get_compressed_data(
+        self, extra_header_size: int, *, data: Optional[bytearray] = None
+    ):
+        if data is None:
+            data = self.take_buffer()
+
         compressed = self.compress_data(data)
         header_size = extra_header_size + 4 + 4  # sizes
         await self.writer.write_uint32(header_size + len(compressed))
         await self.writer.write_uint32(len(data))
         await self.writer.write_bytes(compressed)
-        result = self.writer.buffer
-        self.writer.buffer = bytearray()
-        return result
+        return self.take_buffer()
 
 
 class BaseDecompressor:
