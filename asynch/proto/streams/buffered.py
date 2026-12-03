@@ -176,16 +176,12 @@ class BufferedReader:
 
     async def read_varint(self):
         packets = bytearray()
-        while True:
-            if not (await self._is_buffer_readable()):
-                break
+        while await self._is_buffer_readable():
             packet = self._read_one()
             packets.append(packet)
             if packet < 0x80:
-                break
+                return leb128.u.decode(packets)
 
-        if packets:
-            return leb128.u.decode(packets)
         msg = "Failed to read data from socket. Likely the connection was closed by the remote."
         raise OperationalError(msg)
 

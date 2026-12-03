@@ -54,6 +54,7 @@ class ExecuteContext:
                 self._connection.reader,
                 client_timings=client_timings,
             )
+            self._connection._query_for_database_tracking = self._query
         except PartiallyConsumedQueryError:
             raise
         except (asyncio.CancelledError, SocketTimeoutError):
@@ -67,10 +68,11 @@ class ExecuteContext:
         if exc_type:
             if issubclass(exc_type, (Exception, asyncio.CancelledError, KeyboardInterrupt)):
                 self._connection.reset_last_query()
+                if self._connection._is_reusable_query_error(exc_val):
+                    return
                 if issubclass(exc_type, (asyncio.CancelledError, SocketTimeoutError)):
                     # A stalled or interrupted write may have left bytes in the transport.
                     self._connection.terminate()
                 else:
                     await self._connection.disconnect()
                 raise exc_val
-        self._connection.track_current_database(self._query)
