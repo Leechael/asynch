@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from asynch.errors import ErrorCode, ServerException
 from asynch.proto import constants
 from asynch.proto.block import RowOrientedBlock
 from asynch.proto.connection import Connection
@@ -49,7 +50,7 @@ async def test_progress_reads_revision_54468_fields():
     assert progress.elapsed_ns == 7
 
 
-async def _load_result_packets(conn, *packets):
+async def _load_result_packets(conn, *packets, keep_open=False):
     writer = BufferedWriter()
     block_writer = BlockWriter(conn.reader, writer, conn.context)
     for packet_type, payload in packets:
@@ -57,22 +58,27 @@ async def _load_result_packets(conn, *packets):
         if packet_type == ServerPacket.PROGRESS:
             for value in payload:
                 await writer.write_varint(value)
+        elif packet_type == ServerPacket.EXCEPTION:
+            await writer.write_int32(payload)
+            await writer.write_str("DB::Exception")
+            await writer.write_str("invalid query")
+            await writer.write_str("")
+            await writer.write_uint8(0)  # No nested exception.
         else:
             await writer.write_str("")  # Empty external table name.
             await block_writer.write(payload)
-    await writer.write_varint(ServerPacket.END_OF_STREAM)
+    if not keep_open:
+        await writer.write_varint(ServerPacket.END_OF_STREAM)
 
     stream = asyncio.StreamReader()
     stream.feed_data(bytes(writer.buffer))
-    stream.feed_eof()
+    if not keep_open:
+        stream.feed_eof()
     conn.reader = BufferedReader(stream)
     conn.block_reader = BlockReader(conn.reader, writer, conn.context)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("result_mode", ["ordinary", "streaming", "progress"])
-@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
-async def test_profile_events_result_demux(result_mode, malformed):
+def _result_connection():
     conn = Connection(metrics=False)
     conn.server_info = conn.context.server_info = SimpleNamespace(
         used_revision=constants.CLIENT_REVISION
@@ -81,6 +87,14 @@ async def test_profile_events_result_demux(result_mode, malformed):
     conn.force_connect = AsyncMock()
     conn.send_query = AsyncMock()
     conn.send_external_tables = AsyncMock()
+    return conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result_mode", ["ordinary", "streaming", "progress"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
+async def test_profile_events_result_demux(result_mode, malformed):
+    conn = _result_connection()
     invalid = (ServerPacket.PROFILE_EVENTS, RowOrientedBlock([("name", "String")], [("bad",)]))
     await _load_result_packets(
         conn,
@@ -134,6 +148,46 @@ async def test_profile_events_result_demux(result_mode, malformed):
     assert await conn.execute("SELECT 1 WHERE 0") == []
     assert conn.last_query.profile_events == {}
     assert previous_query.profile_events == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "terminal"),
+    [
+        ("execute", True),
+        ("execute_iter", True),
+        ("execute_with_progress", True),
+        ("execute", False),
+    ],
+)
+async def test_profile_events_retained_on_terminal_wire_error(method, terminal):
+    conn = _result_connection()
+    conn.connected = True
+    conn.is_query_executing = True
+    conn.writer = BufferedWriter(Mock(is_closing=Mock(return_value=False)))
+    conn.disconnect = AsyncMock()
+    await _load_result_packets(
+        conn,
+        (
+            ServerPacket.PROFILE_EVENTS,
+            RowOrientedBlock(PROFILE_COLUMNS, [(8, 0, "SelectedRows", "increment")]),
+        ),
+        (ServerPacket.EXCEPTION, ErrorCode.BAD_ARGUMENTS),
+        keep_open=terminal,
+    )
+
+    with pytest.raises(ServerException, match="invalid query") as exc_info:
+        result = await getattr(conn, method)("SELECT 1")
+        if method != "execute":
+            _ = [item async for item in result]
+
+    assert conn._is_reusable_query_error(exc_info.value) is terminal
+    if terminal:
+        assert conn.last_query.profile_events == {"SelectedRows": 8}
+        conn.disconnect.assert_not_awaited()
+    else:
+        assert conn.last_query is None
+        conn.disconnect.assert_awaited()
 
 
 @pytest.mark.parametrize(

@@ -203,7 +203,9 @@ ignored. The mapping starts empty for each query, and stays empty if the server
 sends no events (for example, with `send_profile_events` disabled). If a decoded
 profile event block cannot be aggregated, `profile_events` becomes `None` for
 the rest of that query rather than exposing incomplete totals. For streaming
-results, consume the result to the end to see all reported events.
+results, consume the result to the end to see all reported events. A complete
+terminal SQL error still raises an exception but leaves any usable profile
+events received before the error available through `last_query`.
 
 The driver issues no additional query. These are the values reported on the
 wire, not the final `system.query_log.ProfileEvents`: ClickHouse can do work

@@ -67,9 +67,12 @@ class ExecuteContext:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if exc_type:
             if issubclass(exc_type, (Exception, asyncio.CancelledError, KeyboardInterrupt)):
-                self._connection.reset_last_query()
                 if self._connection._is_reusable_query_error(exc_val):
+                    last_query = self._connection.last_query
+                    if last_query is None or not last_query.profile_events:
+                        self._connection.reset_last_query()
                     return
+                self._connection.reset_last_query()
                 if issubclass(exc_type, (asyncio.CancelledError, SocketTimeoutError)):
                     # A stalled or interrupted write may have left bytes in the transport.
                     self._connection.terminate()
