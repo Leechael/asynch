@@ -1,10 +1,12 @@
+import asyncio
 import struct
 from asyncio import StreamReader, StreamWriter
 from time import perf_counter
+from typing import Optional
 
 import leb128
 
-from asynch.errors import OperationalError, TooLargeStringSize
+from asynch.errors import OperationalError, SocketTimeoutError, TooLargeStringSize
 from asynch.proto import constants
 from asynch.proto.compression import BaseCompressor, get_decompressor_cls
 
@@ -22,9 +24,15 @@ class ReaderMetrics:
 
 
 class BufferedWriter:
-    def __init__(self, writer: StreamWriter = None, max_buffer_size: int = constants.BUFFER_SIZE):
+    def __init__(
+        self,
+        writer: StreamWriter = None,
+        max_buffer_size: int = constants.BUFFER_SIZE,
+        timeout: Optional[float] = None,
+    ):
         self.max_buffer_size = max_buffer_size
         self.writer = writer
+        self.timeout = timeout
         self.buffer = bytearray()
         self.position = 0
 
@@ -34,7 +42,13 @@ class BufferedWriter:
         self.writer.write(self.buffer)
         self.buffer = bytearray()
         self.position = 0
-        await self.writer.drain()
+        if self.timeout is None:
+            await self.writer.drain()
+        else:
+            try:
+                await asyncio.wait_for(self.writer.drain(), timeout=self.timeout)
+            except asyncio.TimeoutError as exc:
+                raise SocketTimeoutError("Socket write timed out") from exc
 
     async def write_bytes(self, data: bytes):
         self.buffer.extend(data)

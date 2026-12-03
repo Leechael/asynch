@@ -575,7 +575,9 @@ class Connection:
             logger.debug("Cannot ping %s while a query is executing", self)
             return False
 
-        async def receive_response():
+        async def exchange_ping():
+            await self.writer.write_varint(ClientPacket.PING)
+            await self.writer.flush()
             packet_type = await self.reader.read_varint()
             while packet_type == ServerPacket.PROGRESS:
                 await self.receive_progress()
@@ -588,11 +590,7 @@ class Connection:
                 await self.disconnect()
                 return False
 
-            await self.writer.write_varint(ClientPacket.PING)
-            await self.writer.flush()
-            packet_type = await asyncio.wait_for(
-                receive_response(), timeout=self.sync_request_timeout
-            )
+            packet_type = await asyncio.wait_for(exchange_ping(), timeout=self.sync_request_timeout)
             if packet_type != ServerPacket.PONG:
                 msg = self.unexpected_packet_message("Pong", packet_type)
                 raise UnexpectedPacketFromServerError(msg)
@@ -606,9 +604,12 @@ class Connection:
                 "we believe that the connection is incorrect.",
                 exc_info=e,
             )
-        except asyncio.TimeoutError as e:
+        except (asyncio.TimeoutError, SocketTimeoutError) as e:
             logger.debug("Ping timed out", exc_info=e)
-            await self.disconnect()
+            self.terminate()
+        except asyncio.CancelledError:
+            self.terminate()
+            raise
         except (ConnectionError, OSError, RuntimeError) as e:
             # If raised RuntimeError with "TCPTransport the handler is closed" - just returning false,
             # because this is a connection loss case
@@ -1000,12 +1001,12 @@ class Connection:
             ssl=ssl_context,
             server_hostname=server_hostname,
         )
+        self.writer = BufferedWriter(writer, self.buffer_size, timeout=self.send_receive_timeout)
         sock = writer.get_extra_info("socket")
         if sock is not None:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if self.tcp_keepalive:
                 self._set_keepalive(sock)
-        self.writer = BufferedWriter(writer, self.buffer_size)
         self.reader = BufferedReader(
             reader,
             self.buffer_size,
@@ -1027,7 +1028,7 @@ class Connection:
         self.block_reader = None
         self.block_reader_raw = None
         self.block_writer = None
-        self.connected = None
+        self.connected = False
         self._loop = None
 
         self.client_trace_context = None
@@ -1036,18 +1037,36 @@ class Connection:
         self.is_query_executing = False
         self._metrics_query_sent_at = None
 
-    async def disconnect(self):
-        if self.connected:
-            try:
-                await self.writer.close()
-            except (ConnectionError, RuntimeError) as e:
-                # RuntimeError covers a writer whose event loop is already
-                # closed: closing its transport touches the dead loop. The
-                # connection object must still become reusable.
-                logger.debug("Socket closed", exc_info=e)
-            finally:
+    def terminate(self):
+        try:
+            if self.writer is not None and self.writer.writer is not None:
+                self.writer.writer.transport.abort()
+        except (OSError, RuntimeError) as exc:
+            logger.debug("Could not abort socket", exc_info=exc)
+        finally:
+            self.reset_state()
+
+    async def disconnect(self, timeout: Optional[float] = None):
+        if self.writer is None:
+            if self.connected:
                 self.reset_state()
-                self.connected = False
+            return
+
+        try:
+            if timeout is None:
+                await self.writer.close()
+            else:
+                await asyncio.wait_for(self.writer.close(), timeout=timeout)
+        except (ConnectionError, RuntimeError) as exc:
+            # A writer's event loop may already be closed.
+            self.terminate()
+            logger.debug("Socket closed", exc_info=exc)
+        except BaseException:
+            # Abort before reset_state drops the only handle to the transport.
+            self.terminate()
+            raise
+        else:
+            self.reset_state()
 
     async def connect(self):
         if self.connected:
@@ -1060,11 +1079,16 @@ class Connection:
                 return await asyncio.wait_for(
                     self._init_connection(host, port), timeout=self.connect_timeout
                 )
-            except (asyncio.TimeoutError, OSError, ConnectionError) as e:
+            except asyncio.CancelledError:
+                self.terminate()
+                raise
+            except (asyncio.TimeoutError, SocketTimeoutError, OSError, ConnectionError) as e:
                 err = e
-                await self.disconnect()
+                self.terminate()
                 logger.warning("Failed to connect to %s:%s", host, port, exc_info=True)
         if err is not None:
+            if isinstance(err, SocketTimeoutError):
+                raise err
             if isinstance(err, asyncio.TimeoutError):
                 raise SocketTimeoutError(str(err)) from err
             raise NetworkError(str(err)) from err
