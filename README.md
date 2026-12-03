@@ -153,6 +153,22 @@ async with conn.cursor() as cursor:
     await cursor.execute("SELECT count() FROM system.numbers LIMIT 10")
 ```
 
+### Cancelling a query
+
+Call `await cursor.cancel()` from another task on the same event loop to request
+cancellation of that cursor's query. `await conn.cancel()` targets whichever query
+is active on the connection when the call runs. Both return `True` if they sent a
+CANCEL packet and `False` if no query is ready for cancellation or a CANCEL has
+already been sent.
+
+Cancellation is available while reading results, not while sending the query or
+external tables. For an INSERT with client-supplied rows, it is available only
+while awaiting completion after the upload. A sent request does not guarantee
+that the server stopped the query or rolled back any writes.
+
+The query task still owns the response. Let it finish consuming the results,
+including any streamed rows, before reusing the connection.
+
 ## Parameters
 
 Local parameter substitution uses DB-API-style `pyformat` placeholders:
