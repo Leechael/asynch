@@ -229,6 +229,8 @@ class QueryInfo:
     @staticmethod
     def _merge_profile_events(block: BaseBlock, events: dict[str, int]):
         schema = block.columns_with_types
+        if not schema and block.num_rows == 0:
+            return
         columns = {name: i for i, (name, _) in enumerate(schema)}
         if len(columns) != len(schema):
             raise ValueError("Duplicate profile event columns")

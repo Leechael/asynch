@@ -237,3 +237,17 @@ def test_profile_events_discard_unreliable_totals(malformed_row):
 
     query.store_profile_events(valid)
     assert query.profile_events is None
+
+
+def test_profile_events_ignore_empty_zero_column_blocks():
+    query = QueryInfo(None)
+    query.store_profile_events(RowOrientedBlock([], []))
+    assert query.profile_events == {}
+
+    first = RowOrientedBlock(PROFILE_COLUMNS, [(2, 0, "SelectedRows", "increment")])
+    second = RowOrientedBlock(PROFILE_COLUMNS, [(3, 0, "SelectedRows", "increment")])
+    query.store_profile_events(first)
+    query.store_profile_events(RowOrientedBlock([], []))
+    query.store_profile_events(second)
+
+    assert query.profile_events == {"SelectedRows": 5}
