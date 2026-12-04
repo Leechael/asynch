@@ -761,8 +761,11 @@ class Connection:
             return await asyncio.wait_for(
                 self._receive_packet_impl(), timeout=self.send_receive_timeout
             )
+        except asyncio.CancelledError:
+            self.terminate()
+            raise
         except asyncio.TimeoutError as e:
-            await self.disconnect()
+            self.terminate()
             raise SocketTimeoutError(str(e)) from e
         except (ConnectionError, OSError) as e:
             await self.disconnect()
@@ -872,7 +875,10 @@ class Connection:
                     # tasks. Yielding here makes max_block_size an effective fairness knob.
                     await asyncio.sleep(0)
                 yield packet
-        except (Exception, asyncio.CancelledError, KeyboardInterrupt):
+        except (asyncio.CancelledError, SocketTimeoutError):
+            self.terminate()
+            raise
+        except (Exception, KeyboardInterrupt):
             await self.disconnect()
             raise
 

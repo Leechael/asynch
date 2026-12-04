@@ -56,7 +56,10 @@ class ExecuteContext:
             )
         except PartiallyConsumedQueryError:
             raise
-        except (Exception, asyncio.CancelledError, KeyboardInterrupt):
+        except (asyncio.CancelledError, SocketTimeoutError):
+            self._connection.terminate()
+            raise
+        except (Exception, KeyboardInterrupt):
             await self._connection.disconnect()
             raise
 

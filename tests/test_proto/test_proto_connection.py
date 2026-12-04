@@ -152,12 +152,18 @@ async def test_receive_packet_remaps_network_errors_inv_e1(error, expected):
     conn = ProtoConnection()
     conn._receive_packet_impl = AsyncMock(side_effect=error)
     conn.disconnect = AsyncMock()
+    conn.terminate = Mock()
 
     with pytest.raises(expected) as exc_info:
         await conn._receive_packet()
 
     assert exc_info.value.__cause__ is error
-    conn.disconnect.assert_awaited_once()
+    if isinstance(error, asyncio.TimeoutError):
+        conn.terminate.assert_called_once()
+        conn.disconnect.assert_not_awaited()
+    else:
+        conn.disconnect.assert_awaited_once()
+        conn.terminate.assert_not_called()
 
 
 @pytest.mark.asyncio

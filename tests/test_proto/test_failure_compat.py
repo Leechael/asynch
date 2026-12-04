@@ -102,12 +102,14 @@ async def test_cancelled_packet_generator_disconnects_connection():
     conn = ProtoConnection()
     conn.receive_packet = AsyncMock(side_effect=asyncio.CancelledError)
     conn.disconnect = AsyncMock()
+    conn.terminate = Mock()
 
     generator = conn.packet_generator()
     with pytest.raises(asyncio.CancelledError):
         await generator.__anext__()
 
-    conn.disconnect.assert_awaited_once()
+    conn.terminate.assert_called_once()
+    conn.disconnect.assert_not_awaited()
 
 
 async def test_receive_packet_honors_send_receive_timeout():
@@ -122,6 +124,27 @@ async def test_receive_packet_honors_send_receive_timeout():
         await conn._receive_packet()
 
     assert isinstance(exc_info.value.__cause__, asyncio.TimeoutError)
+
+
+async def test_receive_packet_timeout_aborts_transport_without_waiting_for_close():
+    conn = ProtoConnection(send_receive_timeout=0.001)
+    conn.connected = True
+    stream = Mock(wait_closed=AsyncMock())
+    conn.writer = BufferedWriter(stream)
+
+    async def never_returns():
+        await asyncio.sleep(1)
+
+    conn._receive_packet_impl = never_returns
+
+    with pytest.raises(SocketTimeoutError) as exc_info:
+        await conn._receive_packet()
+
+    assert isinstance(exc_info.value.__cause__, asyncio.TimeoutError)
+    assert conn.connected is False
+    assert conn.writer is None
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
 
 
 @pytest.mark.parametrize("buffer_size", [1, 65536])
