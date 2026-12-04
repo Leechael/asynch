@@ -141,6 +141,36 @@ def test_connection_status_offline():
 
 
 @pytest.mark.no_clickhouse
+@pytest.mark.parametrize(
+    ("kwargs", "expected_port"),
+    [
+        pytest.param({}, 9000, id="plain-default"),
+        pytest.param({"secure": True}, 9440, id="tls-default"),
+        pytest.param({"secure": True, "port": 9000}, 9000, id="tls-explicit-plain-port"),
+        pytest.param({"secure": True, "port": PORT}, PORT, id="tls-custom-port"),
+        pytest.param({"dsn": "clickhouses://localhost"}, 9440, id="tls-dsn-default"),
+        pytest.param(
+            {"dsn": "clickhouses://localhost", "secure": False}, 9440, id="tls-dsn-override"
+        ),
+        pytest.param(
+            {"dsn": "clickhouse://localhost", "secure": True}, 9440, id="plain-dsn-tls-kwarg"
+        ),
+        pytest.param(
+            {"dsn": "clickhouse://localhost:9000", "secure": True},
+            9000,
+            id="explicit-port-dsn-tls-kwarg",
+        ),
+        pytest.param({"dsn": "clickhouse://localhost?secure=true"}, 9440, id="query-secure-dsn"),
+    ],
+)
+def test_connection_port(kwargs, expected_port):
+    conn = Connection(**kwargs)
+
+    assert conn.port == expected_port
+    assert conn._connection.hosts[0] == (conn.host, expected_port)
+
+
+@pytest.mark.no_clickhouse
 def test_connection_passes_buffer_size_to_protocol_connection():
     assert Connection(buffer_size=512)._connection.buffer_size == 512
 

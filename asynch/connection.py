@@ -16,7 +16,7 @@ class Connection:
         user: str = constants.DEFAULT_USER,
         password: str = constants.DEFAULT_PASSWORD,
         host: str = constants.DEFAULT_HOST,
-        port: int = constants.DEFAULT_PORT,
+        port: Optional[int] = None,
         database: str = constants.DEFAULT_DATABASE,
         cursor_cls=Cursor,
         echo: bool = False,
@@ -32,13 +32,24 @@ class Connection:
             config.update(kwargs)
             if settings:
                 config["settings"] = settings
+            default_port = (
+                constants.DEFAULT_SECURE_PORT if config.get("secure") else constants.DEFAULT_PORT
+            )
+            port = config.get("port", None) or (default_port if port is None else port)
+            if "port" not in config:
+                config["port"] = port
             self._connection = ProtoConnection(**config, stack_track=stack_track)
             user = config.get("user", None) or user
             password = config.get("password", None) or password
             host = config.get("host", None) or host
-            port = config.get("port", None) or port
             database = config.get("database", None) or database
         else:
+            if port is None:
+                port = (
+                    constants.DEFAULT_SECURE_PORT
+                    if kwargs.get("secure")
+                    else constants.DEFAULT_PORT
+                )
             self._connection = ProtoConnection(
                 host=host,
                 port=port,
