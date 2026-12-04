@@ -23,12 +23,6 @@ class Connection:
         stack_track: bool = False,
         **kwargs,
     ):
-        if port is None:
-            port = (
-                constants.DEFAULT_SECURE_PORT
-                if not dsn and kwargs.get("secure")
-                else constants.DEFAULT_PORT
-            )
         if dsn:
             config = parse_dsn(dsn)
             # Explicit arguments win over the DSN, but `settings` is a mapping:
@@ -38,13 +32,24 @@ class Connection:
             config.update(kwargs)
             if settings:
                 config["settings"] = settings
+            default_port = (
+                constants.DEFAULT_SECURE_PORT if config.get("secure") else constants.DEFAULT_PORT
+            )
+            port = config.get("port", None) or (default_port if port is None else port)
+            if "port" not in config:
+                config["port"] = port
             self._connection = ProtoConnection(**config, stack_track=stack_track)
             user = config.get("user", None) or user
             password = config.get("password", None) or password
             host = config.get("host", None) or host
-            port = config.get("port", None) or port
             database = config.get("database", None) or database
         else:
+            if port is None:
+                port = (
+                    constants.DEFAULT_SECURE_PORT
+                    if kwargs.get("secure")
+                    else constants.DEFAULT_PORT
+                )
             self._connection = ProtoConnection(
                 host=host,
                 port=port,

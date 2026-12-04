@@ -152,6 +152,15 @@ def test_connection_status_offline():
         pytest.param(
             {"dsn": "clickhouses://localhost", "secure": False}, 9440, id="tls-dsn-override"
         ),
+        pytest.param(
+            {"dsn": "clickhouse://localhost", "secure": True}, 9440, id="plain-dsn-tls-kwarg"
+        ),
+        pytest.param(
+            {"dsn": "clickhouse://localhost:9000", "secure": True},
+            9000,
+            id="explicit-port-dsn-tls-kwarg",
+        ),
+        pytest.param({"dsn": "clickhouse://localhost?secure=true"}, 9440, id="query-secure-dsn"),
     ],
 )
 def test_connection_port(kwargs, expected_port):
