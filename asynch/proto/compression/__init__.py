@@ -1,4 +1,5 @@
 import importlib
+import struct
 from typing import TYPE_CHECKING, Optional
 
 from asynch.errors import ChecksumDoesntMatchError, UnknownCompressionMethod
@@ -61,10 +62,9 @@ class BaseCompressor:
 
         compressed = self.compress_data(data)
         header_size = extra_header_size + 4 + 4  # sizes
-        await self.writer.write_uint32(header_size + len(compressed))
-        await self.writer.write_uint32(len(data))
-        await self.writer.write_bytes(compressed)
-        return self.take_buffer()
+        result = bytearray(struct.pack("<II", header_size + len(compressed), len(data)))
+        result.extend(compressed)
+        return result
 
 
 class BaseDecompressor:

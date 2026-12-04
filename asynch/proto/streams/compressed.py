@@ -19,7 +19,7 @@ class CompressedBlockWriter(BlockWriter):
         compress_block_size: int,
         buffer_size: int,
     ):
-        if compress_block_size <= 0:
+        if isinstance(compress_block_size, bool) or compress_block_size <= 0:
             raise ValueError("compress_block_size must be positive")
         self.compressor = compressor
         self.compress_block_size = compress_block_size

@@ -4,7 +4,7 @@ from asyncio import StreamReader
 import pytest
 
 from asynch.connection import Connection
-from asynch.proto.compression import get_compressor_cls
+from asynch.proto.compression import get_compressor_cls, get_decompressor_cls
 from asynch.proto.context import Context
 from asynch.proto.streams.buffered import BufferedReader, BufferedWriter
 from asynch.proto.streams.compressed import CompressedBlockReader, CompressedBlockWriter
@@ -71,3 +71,32 @@ async def test_compressed_block_frames(compression, data_size, expected_frame_si
     else:
         with pytest.raises(EOFError, match="Unexpected EOF while reading bytes"):
             await block_reader.reader.read_bytes(1)
+
+
+@pytest.mark.no_clickhouse
+async def test_get_compressed_data_with_explicit_data_preserves_writer_buffer():
+    compressor = get_compressor_cls("lz4")(BufferedWriter())
+    pending = bytearray(b"pending-buffer-bytes")
+    await compressor.writer.write_bytes(pending)
+
+    frame = await compressor.get_compressed_data(1, data=bytearray(b"hello"))
+
+    assert isinstance(frame, bytearray)
+    compressed_size, uncompressed_size = struct.unpack_from("<II", frame, 0)
+    assert uncompressed_size == len(b"hello")
+    assert compressed_size == 1 + len(frame)
+    decompressor = get_decompressor_cls(compressor.method_byte)(
+        BufferedReader(StreamReader()), BufferedWriter()
+    )
+    assert decompressor.decompress_data(bytes(frame[8:]), uncompressed_size) == b"hello"
+    assert compressor.writer.buffer == pending
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.parametrize("compress_block_size", [0, -1, False, True])
+def test_compressed_block_writer_rejects_invalid_block_size(compress_block_size):
+    compressor = get_compressor_cls("lz4")(BufferedWriter())
+    with pytest.raises(ValueError, match="compress_block_size must be positive"):
+        CompressedBlockWriter(
+            None, BufferedWriter(), Context(), compressor, compress_block_size, 512
+        )
