@@ -1015,7 +1015,11 @@ class Connection:
     async def cancel(self, *, query_owner: Optional[object] = None) -> bool:
         """Send CANCEL for the current query without reading its response."""
         target = self._cancel_target
-        if target is None or (query_owner is not None and target[0] is not query_owner):
+        if (
+            target is None
+            or (query_owner is not None and target[0] is not query_owner)
+            or not self._on_running_loop()
+        ):
             return False
 
         # Keep a later query from starting while the CANCEL write is in flight.
@@ -1024,6 +1028,7 @@ class Connection:
                 self._cancel_target is not target
                 or not self.is_query_executing
                 or not self.connected
+                or self.writer is None
             ):
                 return False
             self._cancel_target = None  # At most one CANCEL per query.

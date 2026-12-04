@@ -295,6 +295,31 @@ async def test_cancel_send_cannot_overlap_a_later_query(failure):
                 await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+async def test_cancel_returns_false_without_writer_or_on_foreign_loop():
+    conn = _query_cancel_connection()
+    conn.is_query_executing = True
+    conn._allow_query_cancel()
+    writer = conn.writer
+
+    conn.writer = None
+    assert await conn.cancel() is False
+    writer.write_varint.assert_not_awaited()
+
+    conn.writer = writer
+    foreign_loop = asyncio.new_event_loop()
+    try:
+        conn._loop = foreign_loop
+        assert await conn.cancel() is False
+        foreign_loop.close()
+        assert await conn.cancel() is False
+    finally:
+        if not foreign_loop.is_closed():
+            foreign_loop.close()
+    writer.write_varint.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_execute(proto_conn: ProtoConnection):
     query = "SELECT 1"
