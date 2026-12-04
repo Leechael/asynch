@@ -15,6 +15,7 @@ class Cursor:
 
     def __init__(self, connection=None, echo: bool = False):
         self._connection = connection
+        self._query_owner = object()
         self._reset_state()
         self._rows = []  # type: ignore
         self._echo = echo
@@ -71,6 +72,17 @@ class Cursor:
 
     def setoutputsize(self, *args):
         """Does nothing, required by DB API."""
+
+    async def cancel(self) -> bool:
+        """Send CANCEL for this cursor's current query from another task.
+
+        Return True if a packet was sent or False if this cursor has no
+        cancellable query. The query caller still owns the response and must
+        consume it, including any streamed results.
+        """
+        if self._connection is None:
+            return False
+        return await self._connection._connection.cancel(query_owner=self._query_owner)
 
     async def close(self):
         self._state = CursorStatus.closed
@@ -267,6 +279,7 @@ class Cursor:
             "external_tables": external_tables,
             "types_check": execution_options.get("types_check", self._types_check),
             "query_id": self._query_id,
+            "_query_owner": self._query_owner,
         }
 
         return execute, execute_kwargs

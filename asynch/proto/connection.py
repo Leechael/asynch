@@ -334,6 +334,7 @@ class Connection:
         self.is_query_executing = False
         self._query_error_at_boundary: Optional[ReferenceType] = None
         self._query_for_database_tracking: Optional[str] = None
+        self._cancel_target: Optional[tuple[object]] = None
         self.client_trace_context = None
 
         self.settings = kwargs.pop("settings", {}).copy()
@@ -787,6 +788,7 @@ class Connection:
             self._query_error_at_boundary = ref(exc)
             self._query_for_database_tracking = None
             self._metrics_query_sent_at = None
+            self._cancel_target = None
             self.is_query_executing = False
         raise exc
 
@@ -882,6 +884,7 @@ class Connection:
             if self._query_for_database_tracking is not None:
                 self.track_current_database(self._query_for_database_tracking)
                 self._query_for_database_tracking = None
+            self._cancel_target = None
             self.is_query_executing = False
             # Clear reader buffer so trailing bytes from this query do not
             # leak into the next query on the same connection.
@@ -1000,8 +1003,44 @@ class Connection:
         return progress
 
     async def send_cancel(self):
-        await self.writer.write_varint(ClientPacket.CANCEL)
-        await self.writer.flush()
+        writer = self.writer
+        await writer.write_varint(ClientPacket.CANCEL)
+        await writer.flush()
+
+    def _allow_query_cancel(self, query_owner: Optional[object] = None) -> None:
+        # Only call after the final outgoing frame has been flushed. Use a fresh
+        # target even when successive queries have the same owner.
+        self._cancel_target = (self if query_owner is None else query_owner,)
+
+    async def cancel(self, *, query_owner: Optional[object] = None) -> bool:
+        """Send CANCEL for the current query without reading its response."""
+        target = self._cancel_target
+        if (
+            target is None
+            or (query_owner is not None and target[0] is not query_owner)
+            or not self._on_running_loop()
+        ):
+            return False
+
+        # Keep a later query from starting while the CANCEL write is in flight.
+        async with self._lock:
+            if (
+                self._cancel_target is not target
+                or not self.is_query_executing
+                or not self.connected
+                or self.writer is None
+            ):
+                return False
+            self._cancel_target = None  # At most one CANCEL per query.
+            writer = self.writer
+            try:
+                await self.send_cancel()
+            except BaseException:
+                # The packet may already be queued. Do not reuse this transport.
+                if self.writer is writer:
+                    self.terminate()
+                raise
+        return True
 
     async def send_addendum(self):
         revision = self.server_info.used_revision
@@ -1111,6 +1150,7 @@ class Connection:
         self.client_trace_context = None
         self.server_info = None
 
+        self._cancel_target = None
         self.is_query_executing = False
         self._query_error_at_boundary = None
         self._query_for_database_tracking = None
@@ -1188,6 +1228,8 @@ class Connection:
         settings=None,
         types_check=False,
         columnar=False,
+        *,
+        _query_owner: Optional[object] = None,
     ):
         """
         Executes query.
@@ -1244,6 +1286,7 @@ class Connection:
                     query_id=query_id,
                     types_check=types_check,
                     columnar=columnar,
+                    query_owner=_query_owner,
                 )
             else:
                 rv = await self.process_ordinary_query(
@@ -1254,6 +1297,7 @@ class Connection:
                     query_id=query_id,
                     types_check=types_check,
                     columnar=columnar,
+                    query_owner=_query_owner,
                 )
             self.last_query.store_elapsed(time() - start_time)
             client_timings = self.last_query.client_timings
@@ -1338,6 +1382,7 @@ class Connection:
 
         await self.send_query(query, query_id=query_id, params=params)
         await self.send_external_tables(external_tables, types_check=types_check)
+        self._allow_query_cancel()
         return await self.receive_result(
             with_column_types=with_column_types, progress=True, columnar=columnar
         )
@@ -1425,6 +1470,7 @@ class Connection:
                 self.server_info.session_timezone = None
 
             self._query_error_at_boundary = None
+            self._cancel_target = None
             self.is_query_executing = True
 
     async def process_ordinary_query(
@@ -1436,12 +1482,15 @@ class Connection:
         query_id: Optional[str] = None,
         types_check: bool = False,
         columnar: bool = False,
+        *,
+        query_owner: Optional[object] = None,
     ):
         if params is not None and not self.context.client_settings["server_side_params"]:
             query = self._substitute(query, params)
 
         await self.send_query(query, query_id=query_id, params=params)
         await self.send_external_tables(external_tables, types_check=types_check)
+        self._allow_query_cancel(query_owner)
         return await self.receive_result(with_column_types=with_column_types, columnar=columnar)
 
     async def send_external_tables(self, tables, types_check=False):
@@ -1512,6 +1561,8 @@ class Connection:
         query_id=None,
         types_check=False,
         columnar=False,
+        *,
+        query_owner: Optional[object] = None,
     ):
         query_without_data = self.normalize_insert_query_for_data(query_without_data)
         await self.send_query(query_without_data, query_id=query_id)
@@ -1522,6 +1573,7 @@ class Connection:
             rv = await self.send_data(
                 sample_block, data, types_check=types_check, columnar=columnar
             )
+            self._allow_query_cancel(query_owner)
             await self.receive_end_of_insert_query()
             return rv
 
@@ -1621,12 +1673,15 @@ class Connection:
         external_tables: Optional[Iterable[Mapping]] = None,
         query_id: Optional[str] = None,
         types_check: bool = False,
+        *,
+        query_owner: Optional[object] = None,
     ):
         if params is not None and not self.context.client_settings["server_side_params"]:
             query = self._substitute(query, params)
 
         await self.send_query(query, query_id=query_id, params=params)
         await self.send_external_tables(external_tables, types_check=types_check)
+        self._allow_query_cancel(query_owner)
         return self.iter_receive_result(with_column_types=with_column_types)
 
     def iter_receive_result(self, with_column_types=False):
@@ -1648,6 +1703,8 @@ class Connection:
         query_id="",
         settings=None,
         types_check=False,
+        *,
+        _query_owner: Optional[object] = None,
     ):
         """
         *New in version 0.0.14.*
@@ -1684,6 +1741,7 @@ class Connection:
                     query_id=query_id,
                     types_check=types_check,
                     columnar=False,
+                    query_owner=_query_owner,
                 )
             else:
                 return await self.iter_process_ordinary_query(
@@ -1693,4 +1751,5 @@ class Connection:
                     external_tables=external_tables,
                     query_id=query_id,
                     types_check=types_check,
+                    query_owner=_query_owner,
                 )

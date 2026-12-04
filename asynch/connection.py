@@ -232,6 +232,16 @@ class Connection:
             msg = f"Ping has failed for {self}"
             raise NetworkError(msg)
 
+    async def cancel(self) -> bool:
+        """Send CANCEL for the current query from another task on the same loop.
+
+        Return True if a packet was sent, not whether the server stopped the
+        query. Return False if there is no cancellable query, including while
+        query data is still being sent. The query caller must consume its
+        response (including any streamed results) before reusing the connection.
+        """
+        return await self._connection.cancel()
+
     async def _refresh(self) -> None:
         """Refresh the connection.
 

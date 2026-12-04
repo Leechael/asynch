@@ -24,9 +24,9 @@ from asynch.proto.connection import (
     Connection as ProtoConnection,
 )
 from asynch.proto.cs import ServerInfo
-from asynch.proto.protocol import ServerPacket
+from asynch.proto.protocol import ClientPacket, ServerPacket
 from asynch.proto.result import ClientTimings, QueryInfo
-from asynch.proto.streams.buffered import ReaderMetrics
+from asynch.proto.streams.buffered import BufferedWriter, ReaderMetrics
 
 
 @pytest.fixture()
@@ -164,6 +164,160 @@ async def test_receive_packet_remaps_network_errors_inv_e1(error, expected):
     else:
         conn.disconnect.assert_awaited_once()
         conn.terminate.assert_not_called()
+
+
+def _query_cancel_connection():
+    conn = ProtoConnection()
+    conn.connected = True
+    conn._loop = asyncio.get_running_loop()
+    conn.ping = AsyncMock(return_value=True)
+    conn.send_query = AsyncMock()
+    conn.send_external_tables = AsyncMock()
+    conn.reader = Mock(read_varint=AsyncMock(return_value=ServerPacket.END_OF_STREAM))
+    conn.writer = Mock(write_varint=AsyncMock(), flush=AsyncMock())
+    return conn
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_insert", [False, True])
+async def test_cancel_only_after_outgoing_query_frames(native_insert):
+    conn = _query_cancel_connection()
+    stages = asyncio.Queue()
+
+    def paused(stage, result=None):
+        async def pause(*args, **kwargs):
+            release = asyncio.Event()
+            stages.put_nowait((stage, release))
+            await release.wait()
+            return result
+
+        return pause
+
+    conn.send_query.side_effect = paused("query header")
+    conn.send_external_tables.side_effect = paused("external tables")
+    blocked = ["query header", "external tables"]
+    if native_insert:
+        conn.receive_sample_block = AsyncMock(
+            side_effect=paused("sample block", RowOrientedBlock([("x", "UInt8")]))
+        )
+        conn.send_data = AsyncMock(side_effect=paused("insert data", 1))
+        receive_end = conn.receive_end_of_insert_query
+
+        async def finish_insert():
+            await paused("insert completion")()
+            await receive_end()
+
+        conn.receive_end_of_insert_query = finish_insert
+        blocked.extend(["sample block", "insert data"])
+        task = asyncio.create_task(conn.execute("INSERT INTO t VALUES", [(1,)]))
+    else:
+        task = asyncio.create_task(conn.execute_with_progress("SELECT 1"))
+
+    try:
+        for stage in blocked:
+            actual, release = await asyncio.wait_for(stages.get(), timeout=2)
+            assert actual == stage
+            assert conn.is_query_executing
+            assert await conn.cancel() is False
+            conn.writer.write_varint.assert_not_awaited()
+            release.set()
+
+        if native_insert:
+            actual, release = await asyncio.wait_for(stages.get(), timeout=2)
+            assert actual == "insert completion"
+            assert await conn.cancel() is True
+            release.set()
+            assert await asyncio.wait_for(task, timeout=2) == 1
+        else:
+            result = await asyncio.wait_for(task, timeout=2)
+            assert await conn.cancel() is True
+            conn.reader.read_varint.assert_not_awaited()
+            assert await result.get_result() == []
+
+        conn.writer.write_varint.assert_awaited_once_with(ClientPacket.CANCEL)
+        assert await conn.cancel() is False
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, OSError("write failed"), asyncio.CancelledError()])
+async def test_cancel_send_cannot_overlap_a_later_query(failure):
+    conn = _query_cancel_connection()
+    sending = asyncio.Event()
+    release = asyncio.Event()
+
+    async def drain():
+        sending.set()
+        await release.wait()
+        if failure is not None:
+            raise failure
+
+    transport = Mock(drain=drain)
+    conn.writer = BufferedWriter(transport)
+    result = await conn.execute_with_progress("SELECT 1")
+    cancel = asyncio.create_task(conn.cancel())
+    followup = None
+    try:
+        await asyncio.wait_for(sending.wait(), timeout=2)
+        transport.write.assert_called_once_with(bytes([ClientPacket.CANCEL]))
+        assert await result.get_result() == []
+        assert not conn.is_query_executing
+        assert await conn.cancel() is False
+
+        if failure is None:
+            followup = asyncio.create_task(conn.execute("SELECT 2"))
+            await asyncio.sleep(0)
+            conn.send_query.assert_awaited_once()
+            release.set()
+            assert await asyncio.wait_for(cancel, timeout=2) is True
+            assert await asyncio.wait_for(followup, timeout=2) == []
+            assert conn.send_query.await_count == 2
+            transport.transport.abort.assert_not_called()
+        else:
+            if isinstance(failure, asyncio.CancelledError):
+                cancel.cancel()
+            else:
+                release.set()
+            with pytest.raises(type(failure)):
+                await asyncio.wait_for(cancel, timeout=2)
+            transport.transport.abort.assert_called_once()
+            assert not conn.connected
+            assert await conn.cancel() is False
+    finally:
+        for task in (cancel, followup):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+async def test_cancel_returns_false_without_writer_or_on_foreign_loop():
+    conn = _query_cancel_connection()
+    conn.is_query_executing = True
+    conn._allow_query_cancel()
+    writer = conn.writer
+
+    conn.writer = None
+    assert await conn.cancel() is False
+    writer.write_varint.assert_not_awaited()
+
+    conn.writer = writer
+    foreign_loop = asyncio.new_event_loop()
+    try:
+        conn._loop = foreign_loop
+        assert await conn.cancel() is False
+        foreign_loop.close()
+        assert await conn.cancel() is False
+    finally:
+        if not foreign_loop.is_closed():
+            foreign_loop.close()
+    writer.write_varint.assert_not_awaited()
 
 
 @pytest.mark.asyncio

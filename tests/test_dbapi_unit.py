@@ -23,6 +23,8 @@ from asynch.errors import (
 from asynch.errors import (
     Warning as AsynchWarning,
 )
+from asynch.proto.block import RowOrientedBlock
+from asynch.proto.protocol import ClientPacket, ServerPacket
 
 pytestmark = pytest.mark.no_clickhouse
 
@@ -214,3 +216,73 @@ async def test_cancelled_cursor_operation_leaves_cursor_reusable(method):
         await getattr(cursor, method)("SELECT 1")
 
     assert cursor.status == "finished"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cancel_from", ["connection", "cursor"])
+async def test_cancel_keeps_the_query_task_as_sole_reader(stream, cancel_from):
+    conn = Connection()
+    cursor = conn.cursor()
+    cursor.set_stream_results(stream, 0)
+    other_cursor = conn.cursor()
+    wire = conn._connection
+    wire.connected = True
+    wire._loop = asyncio.get_running_loop()
+    wire.ping = AsyncMock(return_value=True)
+    wire.writer = Mock(write_varint=AsyncMock(), flush=AsyncMock(), close=AsyncMock())
+    wire.send_query = AsyncMock()
+    wire.send_external_tables = AsyncMock()
+    wire.reader = Mock()
+    columns = [("x", "UInt8")]
+    wire.receive_data = AsyncMock(
+        side_effect=[RowOrientedBlock(columns), RowOrientedBlock(columns, [(7,)])]
+    )
+    reading = asyncio.Event()
+    release = asyncio.Event()
+    reads = []
+    packets = iter([ServerPacket.DATA, ServerPacket.DATA, ServerPacket.END_OF_STREAM])
+
+    async def read_varint():
+        packet = next(packets)
+        if wire.receive_data.await_count == 1:
+            reading.set()
+            await release.wait()
+        return packet
+
+    wire.reader.read_varint = read_varint
+    receive_packet = wire.receive_packet
+
+    async def track_reader(**kwargs):
+        reads.append(asyncio.current_task())
+        return await receive_packet(**kwargs)
+
+    wire.receive_packet = track_reader
+
+    async def consume():
+        await cursor.execute("SELECT 7")
+        return await cursor.fetchall()
+
+    assert await conn.cancel() is False
+    assert await cursor.cancel() is False
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=2)
+        assert await other_cursor.cancel() is False
+        wire.writer.write_varint.assert_not_awaited()
+        status, rows = cursor.status, cursor._rows
+        sender = conn if cancel_from == "connection" else cursor
+        assert await sender.cancel() is True
+        assert await cursor.cancel() is False
+        assert cursor.status == status
+        assert cursor._rows is rows
+        assert reads == [task, task]
+    finally:
+        release.set()
+        assert await asyncio.wait_for(task, timeout=2) == [(7,)]
+
+    wire.writer.write_varint.assert_awaited_once_with(ClientPacket.CANCEL)
+    wire.writer.flush.assert_awaited_once()
+    assert reads == [task, task, task]
+    assert await conn.cancel() is False
+    assert await cursor.cancel() is False
