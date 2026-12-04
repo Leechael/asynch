@@ -1063,8 +1063,11 @@ class Connection:
                 await self.writer.close()
             else:
                 await asyncio.wait_for(self.writer.close(), timeout=timeout)
-        except (ConnectionError, RuntimeError) as exc:
-            # A writer's event loop may already be closed.
+        except asyncio.TimeoutError:
+            self.terminate()
+            raise
+        except (OSError, RuntimeError) as exc:
+            # A writer's event loop may already be closed, or TLS teardown may fail.
             self.terminate()
             logger.debug("Socket closed", exc_info=exc)
         except BaseException:

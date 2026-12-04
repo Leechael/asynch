@@ -1,6 +1,7 @@
 import asyncio
 import builtins
 import importlib.util
+import ssl
 import struct
 from unittest.mock import AsyncMock, Mock
 
@@ -145,6 +146,41 @@ async def test_receive_packet_timeout_aborts_transport_without_waiting_for_close
     assert conn.writer is None
     stream.transport.abort.assert_called_once()
     stream.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "close_error",
+    [OSError("transport closed"), ssl.SSLError("TLS shutdown failed")],
+)
+async def test_disconnect_swallows_non_timeout_oserror_and_aborts(close_error):
+    conn = ProtoConnection()
+    conn.connected = True
+    stream = Mock()
+    conn.writer = Mock(writer=stream, close=AsyncMock(side_effect=close_error))
+
+    await conn.disconnect()
+
+    assert conn.connected is False
+    assert conn.writer is None
+    stream.transport.abort.assert_called_once()
+
+
+async def test_disconnect_timeout_aborts_and_reraises_timeout():
+    conn = ProtoConnection()
+    conn.connected = True
+    stream = Mock()
+
+    async def stall():
+        await asyncio.Event().wait()
+
+    conn.writer = Mock(writer=stream, close=AsyncMock(side_effect=stall))
+
+    with pytest.raises(asyncio.TimeoutError):
+        await conn.disconnect(timeout=0.01)
+
+    assert conn.connected is False
+    assert conn.writer is None
+    stream.transport.abort.assert_called_once()
 
 
 @pytest.mark.parametrize("buffer_size", [1, 65536])

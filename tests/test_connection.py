@@ -254,14 +254,14 @@ async def test_disconnect_resets_wire_state_when_writer_close_fails():
     proto = conn._connection
     proto.connected = True
     proto.is_query_executing = True
-    proto.writer = Mock(close=AsyncMock(side_effect=OSError("close failed")))
+    proto.writer = Mock(close=AsyncMock(side_effect=ValueError("close failed")))
     proto.reader = Mock()
     proto.block_reader = Mock()
     proto.block_reader_raw = Mock()
     proto.block_writer = Mock()
     proto.server_info = Mock()
 
-    with pytest.raises(OSError, match="close failed"):
+    with pytest.raises(ValueError, match="close failed"):
         await proto.disconnect()
 
     assert proto.connected is False
