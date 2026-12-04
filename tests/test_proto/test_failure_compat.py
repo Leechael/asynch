@@ -168,7 +168,9 @@ async def test_query_without_complete_response_disconnects(method, failure):
     stream.close.assert_called_once()
 
 
-@pytest.mark.parametrize("failure", ["eof", "pending_bytes", "protocol_error"])
+@pytest.mark.parametrize(
+    "failure", ["eof", "pending_bytes", "stream_pending_bytes", "protocol_error"]
+)
 async def test_complete_exception_without_clean_transport_disconnects(failure):
     conn, source, stream = _query_connection()
     code = (
@@ -176,15 +178,27 @@ async def test_complete_exception_without_clean_transport_disconnects(failure):
         if failure == "protocol_error"
         else ErrorCode.BAD_ARGUMENTS
     )
-    source.feed_data(await _exception_packet(code))
-    if failure == "eof":
-        source.feed_eof()
-    elif failure == "pending_bytes":
-        source.feed_data(bytes([ServerPacket.DATA]))
+    exc_packet = await _exception_packet(code)
+    reader = conn.reader
+    if failure == "stream_pending_bytes":
+        source = asyncio.StreamReader()
+        reader = BufferedReader(source, buffer_max_size=len(exc_packet), metrics=ReaderMetrics())
+        conn.reader = reader
+        conn.ping = AsyncMock(return_value=True)
+        source.feed_data(exc_packet + bytes([ServerPacket.DATA]))
+    else:
+        source.feed_data(exc_packet)
+        if failure == "eof":
+            source.feed_eof()
+        elif failure == "pending_bytes":
+            source.feed_data(bytes([ServerPacket.DATA]))
 
     with pytest.raises(ServerException, match="query rejected"):
         await conn.execute("SELECT 1")
 
+    if failure == "stream_pending_bytes":
+        assert reader.position == reader.current_buffer_size
+        assert bytes(source._buffer) == bytes([ServerPacket.DATA])
     assert not conn.connected and not conn.is_query_executing
     stream.close.assert_called_once()
 

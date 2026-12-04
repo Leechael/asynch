@@ -762,6 +762,9 @@ class Connection:
             and not writer.writer.is_closing()
         ):
             return False
+        stream_buffer = getattr(reader.reader, "_buffer", None)
+        if isinstance(stream_buffer, (bytes, bytearray)) and stream_buffer:
+            return False
         if self.compression:
             if self.block_reader is None:
                 return False
