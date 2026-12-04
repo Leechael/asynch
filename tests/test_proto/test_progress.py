@@ -151,15 +151,8 @@ async def test_profile_events_result_demux(result_mode, malformed):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "terminal"),
-    [
-        ("execute", True),
-        ("execute_iter", True),
-        ("execute_with_progress", True),
-        ("execute", False),
-    ],
-)
+@pytest.mark.parametrize("method", ["execute", "execute_iter", "execute_with_progress"])
+@pytest.mark.parametrize("terminal", [True, False], ids=["terminal", "non_terminal"])
 async def test_profile_events_retained_on_terminal_wire_error(method, terminal):
     conn = _result_connection()
     conn.connected = True
@@ -188,6 +181,33 @@ async def test_profile_events_retained_on_terminal_wire_error(method, terminal):
     else:
         assert conn.last_query is None
         conn.disconnect.assert_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["execute", "execute_iter", "execute_with_progress"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["empty", "malformed"])
+async def test_profile_events_reset_on_terminal_wire_error_without_valid_events(method, malformed):
+    conn = _result_connection()
+    conn.connected = True
+    conn.is_query_executing = True
+    conn.writer = BufferedWriter(Mock(is_closing=Mock(return_value=False)))
+    conn.disconnect = AsyncMock()
+    packets = []
+    if malformed:
+        packets.append(
+            (ServerPacket.PROFILE_EVENTS, RowOrientedBlock([("name", "String")], [("bad",)]))
+        )
+    packets.append((ServerPacket.EXCEPTION, ErrorCode.BAD_ARGUMENTS))
+    await _load_result_packets(conn, *packets, keep_open=True)
+
+    with pytest.raises(ServerException, match="invalid query") as exc_info:
+        result = await getattr(conn, method)("SELECT 1")
+        if method != "execute":
+            _ = [item async for item in result]
+
+    assert conn._is_reusable_query_error(exc_info.value) is True
+    assert conn.last_query is None
+    conn.disconnect.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

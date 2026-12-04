@@ -396,6 +396,13 @@ class Connection:
     def reset_last_query(self):
         self.last_query = None
 
+    def _finalize_failed_last_query(self, exc: Optional[BaseException]) -> None:
+        if self._is_reusable_query_error(exc):
+            last_query = self.last_query
+            if last_query is not None and last_query.profile_events:
+                return
+        self.reset_last_query()
+
     def get_block_reader(self):
         if self.compression:
             from asynch.proto.streams.compressed import CompressedBlockReader
@@ -950,7 +957,7 @@ class Connection:
                     await asyncio.sleep(0)
                 yield packet
         except (Exception, asyncio.CancelledError, KeyboardInterrupt) as exc:
-            self.reset_last_query()
+            self._finalize_failed_last_query(exc)
             if not self._is_reusable_query_error(exc):
                 if isinstance(exc, (asyncio.CancelledError, SocketTimeoutError)):
                     self.terminate()
