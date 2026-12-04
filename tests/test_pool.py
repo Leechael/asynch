@@ -1,6 +1,6 @@
 import asyncio
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -9,6 +9,7 @@ from asynch.errors import AsynchPoolError, NetworkError
 from asynch.pool import Pool
 from asynch.proto import constants
 from asynch.proto.connection import METRICS_ENV
+from asynch.proto.streams.buffered import BufferedWriter
 
 
 def _get_pool_size(pool: Pool) -> int:
@@ -43,21 +44,112 @@ async def _settled_tcp_connections(
         await asyncio.sleep(_TCP_SAMPLE_INTERVAL)
 
 
-@pytest.mark.no_clickhouse
-@pytest.mark.asyncio
-async def test_release_discards_poisoned_connection_without_raising_inv_s7():
-    pool = Pool(minsize=0, maxsize=1)
+def _connection_with_stream(wait_closed):
     conn = Connection()
+    stream = Mock(wait_closed=AsyncMock(side_effect=wait_closed))
+    conn._opened = True
     conn._connection.connected = True
-    conn._connection.is_query_executing = True
+    conn._connection.writer = BufferedWriter(stream)
+    return conn, stream
 
-    conn.close = AsyncMock()
+
+@pytest.mark.no_clickhouse
+@pytest.mark.parametrize("cancel_release", [False, True])
+async def test_release_discards_poisoned_connection_without_waiting_inv_s7(cancel_release):
+    pool = Pool(minsize=0, maxsize=1)
+    conn, stream = _connection_with_stream(None)
+    conn._connection.is_query_executing = True
     pool._acquired_connections.add(conn)
 
-    await pool._release_connection(conn)
+    if cancel_release:
+        started = asyncio.Event()
+
+        async def release():
+            started.set()
+            await pool._release_connection(conn)
+
+        async with pool._lock:
+            task = asyncio.create_task(release())
+            await started.wait()
+            stream.transport.abort.assert_called_once()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    else:
+        await pool._release_connection(conn)
 
     assert pool.acquired_connections == 0
     assert pool.free_connections == 0
+    assert conn.closed and not conn.connected and not conn.is_query_executing
+    assert conn._connection.writer is None
+    stream.transport.abort.assert_called_once()
+    stream.close.assert_not_called()
+    stream.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.parametrize("cancel_shutdown", [False, True])
+async def test_shutdown_aborts_hanging_close_and_cleans_up_detached_connections(cancel_shutdown):
+    pool = Pool(minsize=0, maxsize=2, close_timeout=None if cancel_shutdown else 0.01)
+    started = asyncio.Event()
+
+    async def wait_closed():
+        started.set()
+        await asyncio.Event().wait()
+
+    hanging, hanging_stream = _connection_with_stream(wait_closed)
+    healthy, healthy_stream = _connection_with_stream(None)
+    pool._return_free_connection(hanging)
+    pool._acquired_connections.add(healthy)
+
+    shutdown = asyncio.create_task(pool.shutdown())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    if cancel_shutdown:
+        shutdown.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
+        healthy_stream.transport.abort.assert_called_once()
+        healthy_stream.close.assert_not_called()
+    else:
+        await asyncio.wait_for(shutdown, timeout=1)
+        healthy_stream.transport.abort.assert_not_called()
+        healthy_stream.close.assert_called_once()
+        healthy_stream.wait_closed.assert_awaited_once()
+
+    hanging_stream.close.assert_called_once()
+    hanging_stream.wait_closed.assert_awaited_once()
+    hanging_stream.transport.abort.assert_called_once()
+    for conn in (hanging, healthy):
+        assert conn.closed and not conn.opened and not conn.connected
+        assert conn._connection.writer is None
+    assert pool.closed and _get_pool_size(pool) == 0
+    assert not pool._idle_since
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.parametrize(
+    "close_timeout",
+    [0, -1, False, True, float("nan"), float("inf")],
+)
+def test_pool_rejects_nonpositive_close_timeout(close_timeout):
+    with pytest.raises(ValueError, match="close_timeout is expected to be greater than zero"):
+        Pool(close_timeout=close_timeout)
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+async def test_discard_acquired_connection_wakes_capacity_waiter():
+    pool = Pool(minsize=0, maxsize=1)
+    conn = Connection()
+    conn.close = AsyncMock()
+    pool._acquired_connections.add(conn)
+    wait_event = pool._state_changed
+
+    await pool._discard_acquired_connection(conn)
+
+    assert wait_event.is_set()
+    assert pool._state_changed is not wait_event
+    assert pool.acquired_connections == 0
     conn.close.assert_awaited_once()
 
 
@@ -248,6 +340,36 @@ async def test_cancelled_checkout_releases_its_connection_reservation():
 
     replacement = Connection()
     replacement._connection.connected = True
+    pool._new_connection = AsyncMock(return_value=replacement)
+    assert await pool._acquire_connection() is replacement
+
+
+@pytest.mark.no_clickhouse
+async def test_cancelled_checkout_aborts_connection_during_idle_ping():
+    pool = Pool(minsize=0, maxsize=1, pool_recycle=0)
+    stale, stream = _connection_with_stream(None)
+    stale._connection.reader = Mock()
+    stale._connection.reader.reader.at_eof.return_value = False
+    pool._return_free_connection(stale)
+    writing_ping = asyncio.Event()
+
+    async def stalled_drain():
+        writing_ping.set()
+        await asyncio.Event().wait()
+
+    stream.drain = AsyncMock(side_effect=stalled_drain)
+    acquire = asyncio.create_task(pool._acquire_connection())
+    await asyncio.wait_for(writing_ping.wait(), timeout=1)
+    acquire.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await acquire
+
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
+    assert stale.closed and not stale.connected
+    assert _get_pool_size(pool) == 0
+
+    replacement = Connection()
     pool._new_connection = AsyncMock(return_value=replacement)
     assert await pool._acquire_connection() is replacement
 

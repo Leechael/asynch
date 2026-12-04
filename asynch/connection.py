@@ -155,23 +155,30 @@ class Connection:
     def echo(self) -> bool:
         return self._echo
 
-    async def close(self) -> None:
-        """Close the connection."""
+    async def close(self, timeout: Optional[float] = None) -> None:
+        """Close gracefully, aborting the transport on timeout or cancellation.
+
+        By default, wait indefinitely for graceful close. A timeout is in
+        seconds and raises `asyncio.TimeoutError` after the connection is closed.
+        """
 
         try:
-            if self.connected:
+            if timeout is None:
                 await self._connection.disconnect()
+            else:
+                await self._connection.disconnect(timeout=timeout)
         finally:
             self._opened = False
             self._closed = True
 
     def terminate(self) -> None:
-        if self.connected:
-            self._connection.writer.writer.transport.abort()
-            self._connection.reset_state()
-            self._connection.connected = False
-        self._opened = False
-        self._closed = True
+        """Abort the transport and mark the connection closed without waiting."""
+
+        try:
+            self._connection.terminate()
+        finally:
+            self._opened = False
+            self._closed = True
 
     async def commit(self):
         return None

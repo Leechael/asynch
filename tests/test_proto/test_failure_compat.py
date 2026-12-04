@@ -1,6 +1,7 @@
 import asyncio
 import builtins
 import importlib.util
+import ssl
 import struct
 from unittest.mock import AsyncMock, Mock
 
@@ -102,12 +103,14 @@ async def test_cancelled_packet_generator_disconnects_connection():
     conn = ProtoConnection()
     conn.receive_packet = AsyncMock(side_effect=asyncio.CancelledError)
     conn.disconnect = AsyncMock()
+    conn.terminate = Mock()
 
     generator = conn.packet_generator()
     with pytest.raises(asyncio.CancelledError):
         await generator.__anext__()
 
-    conn.disconnect.assert_awaited_once()
+    conn.terminate.assert_called_once()
+    conn.disconnect.assert_not_awaited()
 
 
 async def test_receive_packet_honors_send_receive_timeout():
@@ -122,6 +125,168 @@ async def test_receive_packet_honors_send_receive_timeout():
         await conn._receive_packet()
 
     assert isinstance(exc_info.value.__cause__, asyncio.TimeoutError)
+
+
+async def test_receive_packet_timeout_aborts_transport_without_waiting_for_close():
+    conn = ProtoConnection(send_receive_timeout=0.001)
+    conn.connected = True
+    stream = Mock(wait_closed=AsyncMock())
+    conn.writer = BufferedWriter(stream)
+
+    async def never_returns():
+        await asyncio.sleep(1)
+
+    conn._receive_packet_impl = never_returns
+
+    with pytest.raises(SocketTimeoutError) as exc_info:
+        await conn._receive_packet()
+
+    assert isinstance(exc_info.value.__cause__, asyncio.TimeoutError)
+    assert conn.connected is False
+    assert conn.writer is None
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "close_error",
+    [OSError("transport closed"), ssl.SSLError("TLS shutdown failed")],
+)
+async def test_disconnect_swallows_non_timeout_oserror_and_aborts(close_error):
+    conn = ProtoConnection()
+    conn.connected = True
+    stream = Mock()
+    conn.writer = Mock(writer=stream, close=AsyncMock(side_effect=close_error))
+
+    await conn.disconnect()
+
+    assert conn.connected is False
+    assert conn.writer is None
+    stream.transport.abort.assert_called_once()
+
+
+async def test_disconnect_timeout_aborts_and_reraises_timeout():
+    conn = ProtoConnection()
+    conn.connected = True
+    stream = Mock()
+
+    async def stall():
+        await asyncio.Event().wait()
+
+    conn.writer = Mock(writer=stream, close=AsyncMock(side_effect=stall))
+
+    with pytest.raises(asyncio.TimeoutError):
+        await conn.disconnect(timeout=0.01)
+
+    assert conn.connected is False
+    assert conn.writer is None
+    stream.transport.abort.assert_called_once()
+
+
+@pytest.mark.parametrize("buffer_size", [1, 65536])
+async def test_query_drain_honors_send_receive_timeout(monkeypatch, buffer_size):
+    conn = ProtoConnection(send_receive_timeout=0.01, buffer_size=buffer_size)
+    stream = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+    stream.get_extra_info.return_value = None
+    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(Mock(), stream)))
+
+    async def receive_hello():
+        conn.server_info = Mock(used_revision=0)
+
+    conn.receive_hello = receive_hello
+    await conn.connect()
+    conn.ping = AsyncMock(return_value=True)
+
+    async def stall():
+        await asyncio.Event().wait()
+
+    stream.drain.side_effect = stall
+    with pytest.raises(SocketTimeoutError) as exc_info:
+        await asyncio.wait_for(conn.execute("SELECT 1"), timeout=0.5)
+
+    assert isinstance(exc_info.value.__cause__, asyncio.TimeoutError)
+    assert conn.connected is False
+    assert conn.is_query_executing is False
+    assert conn.writer is None
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
+
+
+async def test_cancelled_query_drain_aborts_without_waiting_for_close():
+    conn = ProtoConnection()
+    conn.connected = True
+    conn._loop = asyncio.get_running_loop()
+    conn.ping = AsyncMock(return_value=True)
+    conn.server_info = Mock(used_revision=0)
+    draining = asyncio.Event()
+
+    async def stall():
+        draining.set()
+        await asyncio.Event().wait()
+
+    stream = Mock(drain=AsyncMock(side_effect=stall), wait_closed=AsyncMock())
+    conn.writer = BufferedWriter(stream)
+    query = asyncio.create_task(conn.execute("SELECT 1"))
+    await asyncio.wait_for(draining.wait(), timeout=1)
+
+    query.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await query
+
+    assert not conn.connected and not conn.is_query_executing
+    assert conn.writer is None
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
+
+
+async def test_hello_drain_timeout_aborts_before_connect_failover(monkeypatch):
+    conn = ProtoConnection(alt_hosts="backup", send_receive_timeout=0.01)
+
+    async def stall():
+        await asyncio.Event().wait()
+
+    primary = Mock(drain=AsyncMock(side_effect=stall), wait_closed=AsyncMock())
+    backup = Mock(drain=AsyncMock())
+    primary.get_extra_info.return_value = backup.get_extra_info.return_value = None
+    monkeypatch.setattr(
+        asyncio, "open_connection", AsyncMock(side_effect=[(Mock(), primary), (Mock(), backup)])
+    )
+
+    async def receive_hello():
+        conn.server_info = Mock(used_revision=0)
+
+    conn.receive_hello = receive_hello
+    await asyncio.wait_for(conn.connect(), timeout=0.5)
+
+    assert conn.connected and conn.host == "backup"
+    assert conn.writer.writer is backup
+    primary.transport.abort.assert_called_once()
+    primary.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.parametrize("sync_request_timeout,send_receive_timeout", [(0.01, 1), (1, 0.01)])
+async def test_ping_write_honors_both_timeouts(sync_request_timeout, send_receive_timeout):
+    conn = ProtoConnection(
+        sync_request_timeout=sync_request_timeout, send_receive_timeout=send_receive_timeout
+    )
+    conn.connected = True
+    conn.reader = Mock(read_varint=AsyncMock())
+    conn.reader.reader.at_eof.return_value = False
+
+    async def stall():
+        await asyncio.Event().wait()
+
+    stream = Mock(drain=AsyncMock(side_effect=stall), wait_closed=AsyncMock(side_effect=stall))
+    conn.writer = BufferedWriter(stream, timeout=send_receive_timeout)
+    reader = conn.reader
+
+    assert await asyncio.wait_for(conn.ping(), timeout=0.5) is False
+
+    assert conn.connected is False
+    stream.write.assert_called_once_with(bytes([ClientPacket.PING]))
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
+    reader.read_varint.assert_not_awaited()
 
 
 async def test_ping_honors_sync_request_timeout():

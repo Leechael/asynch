@@ -1,7 +1,7 @@
 import asyncio
 from typing import TYPE_CHECKING, Optional
 
-from asynch.errors import PartiallyConsumedQueryError
+from asynch.errors import PartiallyConsumedQueryError, SocketTimeoutError
 from asynch.proto.result import ClientTimings, QueryInfo
 
 if TYPE_CHECKING:
@@ -56,7 +56,10 @@ class ExecuteContext:
             )
         except PartiallyConsumedQueryError:
             raise
-        except (Exception, asyncio.CancelledError, KeyboardInterrupt):
+        except (asyncio.CancelledError, SocketTimeoutError):
+            self._connection.terminate()
+            raise
+        except (Exception, KeyboardInterrupt):
             await self._connection.disconnect()
             raise
 
@@ -64,6 +67,10 @@ class ExecuteContext:
         if exc_type:
             if issubclass(exc_type, (Exception, asyncio.CancelledError, KeyboardInterrupt)):
                 self._connection.reset_last_query()
-                await self._connection.disconnect()
+                if issubclass(exc_type, (asyncio.CancelledError, SocketTimeoutError)):
+                    # A stalled or interrupted write may have left bytes in the transport.
+                    self._connection.terminate()
+                else:
+                    await self._connection.disconnect()
                 raise exc_val
         self._connection.track_current_database(self._query)

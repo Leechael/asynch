@@ -1,7 +1,8 @@
 import asyncio
 import logging
+import math
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from time import perf_counter
 from typing import Optional
@@ -31,6 +32,7 @@ class Pool:
         maxsize: int = constants.POOL_MAX_SIZE,
         pool_recycle: float = constants.POOL_RECYCLE,
         metrics: Optional[bool] = None,
+        close_timeout: Optional[float] = 5.0,
         **kwargs,
     ):
         if maxsize < 1:
@@ -41,10 +43,17 @@ class Pool:
             raise ValueError("minsize is greater than maxsize")
         if pool_recycle < -1:
             raise ValueError("pool_recycle is expected to be greater or equal to -1")
+        if close_timeout is not None and (
+            isinstance(close_timeout, bool)
+            or not math.isfinite(close_timeout)
+            or close_timeout <= 0
+        ):
+            raise ValueError("close_timeout is expected to be greater than zero")
 
         self._maxsize = maxsize
         self._minsize = minsize
         self._pool_recycle = pool_recycle
+        self._close_timeout = close_timeout
         self.metrics = PoolMetrics() if resolve_metrics_enabled(metrics) else None
         self._connection_kwargs = kwargs
         self._sem = asyncio.Semaphore(maxsize)
@@ -184,13 +193,36 @@ class Pool:
         """Close a connection without exposing pool-maintenance failures."""
 
         try:
-            await conn.close()
+            await conn.close(timeout=self._close_timeout)
         except Exception:
             logger.warning("failed to discard %s", conn, exc_info=True)
 
+    async def _discard_connections(self, connections: Iterable[Connection]) -> None:
+        remaining = iter(connections)
+        try:
+            for conn in remaining:
+                await self._discard_connection(conn)
+        except asyncio.CancelledError:
+            # The in-flight close has aborted; the rest are already detached.
+            for conn in remaining:
+                conn.terminate()
+            raise
+
+    def _abort_cancelled_checkout_or_release(self, conn: Connection) -> None:
+        # Pool lock sections never suspend once acquired. Finish ownership
+        # cleanup synchronously rather than awaiting the lock after cancellation.
+        if self._remove_acquired_connection(conn):
+            conn.terminate()
+            self._notify_state_changed()
+
     async def _discard_acquired_connection(self, conn: Connection) -> None:
-        async with self._lock:
-            self._remove_acquired_connection(conn)
+        try:
+            async with self._lock:
+                if self._remove_acquired_connection(conn):
+                    self._notify_state_changed()
+        except asyncio.CancelledError:
+            self._abort_cancelled_checkout_or_release(conn)
+            raise
         await self._discard_connection(conn)
 
     async def _new_connection(self) -> Connection:
@@ -251,6 +283,9 @@ class Pool:
             if self._needs_idle_ping(idle_since):
                 try:
                     await conn.ping()
+                except asyncio.CancelledError:
+                    self._abort_cancelled_checkout_or_release(conn)
+                    raise
                 except Exception:
                     logger.debug("idle connection %s failed its checkout ping", conn, exc_info=True)
                     await self._discard_acquired_connection(conn)
@@ -273,15 +308,26 @@ class Pool:
         # As on acquire, the lock only protects synchronous ownership updates.
         # Replenishment is deliberately lazy on a later acquire, so a borrower
         # never waits for connection creation while returning its connection.
-        async with self._lock:
-            if not self._remove_acquired_connection(conn):
-                raise AsynchPoolError(f"the connection {conn} does not belong to {self}")
+        dirty = conn.is_query_executing and conn in self._acquired_connections
+        if dirty:
+            # Do not wait for the lock with a half-consumed query still on the wire.
+            conn.terminate()
 
-            if conn.connected and not conn.is_query_executing:
-                self._return_free_connection(conn)
-                return
+        try:
+            async with self._lock:
+                if not self._remove_acquired_connection(conn):
+                    raise AsynchPoolError(f"the connection {conn} does not belong to {self}")
 
-        await self._discard_connection(conn)
+                self._notify_state_changed()
+                if conn.connected and not conn.is_query_executing:
+                    self._return_free_connection(conn)
+                    return
+        except asyncio.CancelledError:
+            self._abort_cancelled_checkout_or_release(conn)
+            raise
+
+        if not dirty:
+            await self._discard_connection(conn)
 
     async def _init_connections(self, n: int, *, strict: bool = False) -> None:
         if n < 0:
@@ -307,8 +353,7 @@ class Pool:
             connections = [result for result in cancelled_results if isinstance(result, Connection)]
             async with self._lock:
                 self._finish_connection_reservation(n)
-            for conn in connections:
-                await self._discard_connection(conn)
+            await self._discard_connections(connections)
             raise
         connections = [result for result in results if isinstance(result, Connection)]
         failures = [result for result in results if isinstance(result, Exception)]
@@ -324,8 +369,7 @@ class Pool:
                     self._return_free_connection(conn)
 
         if not keep_connections:
-            for conn in connections:
-                await self._discard_connection(conn)
+            await self._discard_connections(connections)
         if strict and failures:
             msg = f"failed to create the {n} connection(s) for the {self}"
             raise AsynchPoolError(msg) from failures[0]
@@ -399,7 +443,10 @@ class Pool:
         return self
 
     async def shutdown(self) -> None:
-        """Detach all connections, then close them outside the pool lock."""
+        """Detach connections, then close each with the configured `close_timeout`.
+
+        `close_timeout` is in seconds. Use `None` to wait indefinitely.
+        """
 
         # The lock covers only the synchronous container drain.  Closing the
         # sockets outside it lets concurrent borrowers finish their cleanup.
@@ -413,5 +460,4 @@ class Pool:
             self._closed = True
             self._notify_state_changed()
 
-        for conn in connections:
-            await self._discard_connection(conn)
+        await self._discard_connections(connections)
