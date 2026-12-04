@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
@@ -42,7 +43,11 @@ class Pool:
             raise ValueError("minsize is greater than maxsize")
         if pool_recycle < -1:
             raise ValueError("pool_recycle is expected to be greater or equal to -1")
-        if close_timeout is not None and not close_timeout > 0:
+        if close_timeout is not None and (
+            isinstance(close_timeout, bool)
+            or not math.isfinite(close_timeout)
+            or close_timeout <= 0
+        ):
             raise ValueError("close_timeout is expected to be greater than zero")
 
         self._maxsize = maxsize
@@ -211,8 +216,13 @@ class Pool:
             self._notify_state_changed()
 
     async def _discard_acquired_connection(self, conn: Connection) -> None:
-        async with self._lock:
-            self._remove_acquired_connection(conn)
+        try:
+            async with self._lock:
+                if self._remove_acquired_connection(conn):
+                    self._notify_state_changed()
+        except asyncio.CancelledError:
+            self._abort_cancelled_checkout_or_release(conn)
+            raise
         await self._discard_connection(conn)
 
     async def _new_connection(self) -> Connection:
@@ -308,6 +318,7 @@ class Pool:
                 if not self._remove_acquired_connection(conn):
                     raise AsynchPoolError(f"the connection {conn} does not belong to {self}")
 
+                self._notify_state_changed()
                 if conn.connected and not conn.is_query_executing:
                     self._return_free_connection(conn)
                     return

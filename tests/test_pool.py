@@ -127,9 +127,30 @@ async def test_shutdown_aborts_hanging_close_and_cleans_up_detached_connections(
 
 
 @pytest.mark.no_clickhouse
-def test_pool_rejects_nonpositive_close_timeout():
+@pytest.mark.parametrize(
+    "close_timeout",
+    [0, -1, False, True, float("nan"), float("inf")],
+)
+def test_pool_rejects_nonpositive_close_timeout(close_timeout):
     with pytest.raises(ValueError, match="close_timeout is expected to be greater than zero"):
-        Pool(close_timeout=0)
+        Pool(close_timeout=close_timeout)
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+async def test_discard_acquired_connection_wakes_capacity_waiter():
+    pool = Pool(minsize=0, maxsize=1)
+    conn = Connection()
+    conn.close = AsyncMock()
+    pool._acquired_connections.add(conn)
+    wait_event = pool._state_changed
+
+    await pool._discard_acquired_connection(conn)
+
+    assert wait_event.is_set()
+    assert pool._state_changed is not wait_event
+    assert pool.acquired_connections == 0
+    conn.close.assert_awaited_once()
 
 
 @pytest.mark.no_clickhouse
