@@ -138,13 +138,17 @@ async def test_progress_totals(conn):
 
 
 async def test_select_with_progress_error(conn):
-    progress = await conn._connection.execute_with_progress("SELECT error")
+    connection = conn._connection
+    writer = connection.writer
+    progress = await connection.execute_with_progress("SELECT error")
 
     with pytest.raises(ServerException):
         async for _ in progress:
             pass
 
-    assert not conn._connection.connected
+    assert connection.connected
+    assert await connection.execute("SELECT 1") == [(1,)]
+    assert connection.writer is writer
 
 
 async def test_select_with_progress_no_progress_unwind(conn):
@@ -179,13 +183,17 @@ async def test_select_with_iter_with_column_types(conn):
 
 
 async def test_select_with_iter_error(conn):
-    result = await conn._connection.execute_iter("SELECT error")
+    connection = conn._connection
+    writer = connection.writer
+    result = await connection.execute_iter("SELECT error")
 
     with pytest.raises(ServerException):
         async for _ in result:
             pass
 
-    assert not conn._connection.connected
+    assert connection.connected
+    assert await connection.execute("SELECT 1") == [(1,)]
+    assert connection.writer is writer
 
 
 async def test_logs(conn):

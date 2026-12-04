@@ -12,10 +12,13 @@ from types import GeneratorType
 from typing import Any, Iterable, Mapping, Optional, Union
 from urllib.parse import urlparse
 from uuid import UUID
+from weakref import ReferenceType, ref
 
 from asynch.errors import (
+    ErrorCode,
     NetworkError,
     PartiallyConsumedQueryError,
+    ServerException,
     SocketTimeoutError,
     UnexpectedPacketFromServerError,
     UnknownPacketFromServerError,
@@ -70,6 +73,17 @@ _METRICS_TRUE_VALUES = {"1", "true", "on"}
 
 TYPED_DATETIME_ENV = "ASYNCH_TYPED_DATETIME_LITERALS"
 _TYPED_DATETIME_FALSE_VALUES = {"0", "false", "off"}
+
+_PROTOCOL_AND_TRANSPORT_ERROR_CODES = {
+    ErrorCode.CANNOT_READ_FROM_SOCKET,
+    ErrorCode.CANNOT_WRITE_TO_SOCKET,
+    ErrorCode.UNKNOWN_PACKET_FROM_CLIENT,
+    ErrorCode.UNKNOWN_PACKET_FROM_SERVER,
+    ErrorCode.UNEXPECTED_PACKET_FROM_CLIENT,
+    ErrorCode.UNEXPECTED_PACKET_FROM_SERVER,
+    ErrorCode.SOCKET_TIMEOUT,
+    ErrorCode.NETWORK_ERROR,
+}
 
 
 def resolve_metrics_enabled(metrics: Optional[bool]) -> bool:
@@ -318,6 +332,8 @@ class Connection:
         self.block_writer: Optional[BlockWriter] = None
         self.block_reader_raw: Optional[BlockReader] = None
         self.is_query_executing = False
+        self._query_error_at_boundary: Optional[ReferenceType] = None
+        self._query_for_database_tracking: Optional[str] = None
         self.client_trace_context = None
 
         self.settings = kwargs.pop("settings", {}).copy()
@@ -727,10 +743,59 @@ class Connection:
                 row["text"],
             )
 
-    async def receive_packet(self):
+    def _is_reusable_query_error(self, exc: Optional[BaseException]) -> bool:
+        boundary_error = self._query_error_at_boundary
+        return exc is not None and boundary_error is not None and boundary_error() is exc
+
+    def _at_query_error_boundary(self, exc: Optional[ServerException]) -> bool:
+        reader, writer = self.reader, self.writer
+        if not (
+            self.connected
+            and self.is_query_executing
+            and reader is not None
+            and reader.position == reader.current_buffer_size
+            and not reader.reader.at_eof()
+            and reader.reader.exception() is None
+            and writer is not None
+            and writer.position == 0
+            and writer.writer is not None
+            and not writer.writer.is_closing()
+        ):
+            return False
+        stream_buffer = getattr(reader.reader, "_buffer", None)
+        if isinstance(stream_buffer, (bytes, bytearray)) and stream_buffer:
+            return False
+        if self.compression:
+            if self.block_reader is None:
+                return False
+            block_reader = self.block_reader.reader
+            if block_reader.position != block_reader.current_buffer_size:
+                return False
+        # The wire also carries server-side network and protocol failures.
+        while isinstance(exc, ServerException):
+            if exc.code in _PROTOCOL_AND_TRANSPORT_ERROR_CODES:
+                return False
+            exc = exc.nested
+        return exc is None
+
+    def _raise_query_exception(self, packet):
+        # Only ordinary query response consumers opt in, after all client data
+        # was sent and the entire Exception packet (including nested errors) was decoded.
+        exc = packet.exception
+        if isinstance(exc, ServerException) and self._at_query_error_boundary(exc):
+            # Match the exact error without keeping its traceback on the idle connection.
+            self._query_error_at_boundary = ref(exc)
+            self._query_for_database_tracking = None
+            self._metrics_query_sent_at = None
+            self.is_query_executing = False
+        raise exc
+
+    async def receive_packet(self, *, reuse_after_error=False):
         packet = await self._receive_packet()
 
         if packet.type == ServerPacket.EXCEPTION:
+            if reuse_after_error:
+                self._raise_query_exception(packet)
             raise packet.exception
 
         elif packet.type == ServerPacket.PROGRESS:
@@ -813,6 +878,10 @@ class Connection:
             )
             self.log_block(block)
         elif packet_type == ServerPacket.END_OF_STREAM:
+            # Deferred results can return to the caller before the server accepts USE.
+            if self._query_for_database_tracking is not None:
+                self.track_current_database(self._query_for_database_tracking)
+                self._query_for_database_tracking = None
             self.is_query_executing = False
             # Clear reader buffer so trailing bytes from this query do not
             # leak into the next query on the same connection.
@@ -861,7 +930,7 @@ class Connection:
                 packet = (
                     await self._receive_progress_packet()
                     if progress
-                    else await self.receive_packet()
+                    else await self.receive_packet(reuse_after_error=True)
                 )
                 if not packet:
                     break
@@ -875,18 +944,20 @@ class Connection:
                     # tasks. Yielding here makes max_block_size an effective fairness knob.
                     await asyncio.sleep(0)
                 yield packet
-        except (asyncio.CancelledError, SocketTimeoutError):
-            self.terminate()
-            raise
-        except (Exception, KeyboardInterrupt):
-            await self.disconnect()
+        except (Exception, asyncio.CancelledError, KeyboardInterrupt) as exc:
+            self.reset_last_query()
+            if not self._is_reusable_query_error(exc):
+                if isinstance(exc, (asyncio.CancelledError, SocketTimeoutError)):
+                    self.terminate()
+                else:
+                    await self.disconnect()
             raise
 
     async def _receive_progress_packet(self):
         packet = await self._receive_packet()
 
         if packet.type == ServerPacket.EXCEPTION:
-            raise packet.exception
+            self._raise_query_exception(packet)
 
         if packet.type == ServerPacket.PROGRESS:
             self.last_query.store_progress(packet.progress)
@@ -1041,6 +1112,8 @@ class Connection:
         self.server_info = None
 
         self.is_query_executing = False
+        self._query_error_at_boundary = None
+        self._query_for_database_tracking = None
         self._metrics_query_sent_at = None
 
     def terminate(self):
@@ -1095,6 +1168,9 @@ class Connection:
                 err = e
                 self.terminate()
                 logger.warning("Failed to connect to %s:%s", host, port, exc_info=True)
+            except (Exception, KeyboardInterrupt):
+                self.terminate()
+                raise
         if err is not None:
             if isinstance(err, SocketTimeoutError):
                 raise err
@@ -1348,6 +1424,7 @@ class Connection:
             if self.server_info is not None:
                 self.server_info.session_timezone = None
 
+            self._query_error_at_boundary = None
             self.is_query_executing = True
 
     async def process_ordinary_query(
