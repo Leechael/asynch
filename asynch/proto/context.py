@@ -67,7 +67,7 @@ class ExecuteContext:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if exc_type:
             if issubclass(exc_type, (Exception, asyncio.CancelledError, KeyboardInterrupt)):
-                self._connection.reset_last_query()
+                self._connection._finalize_failed_last_query(exc_val)
                 if self._connection._is_reusable_query_error(exc_val):
                     return
                 if issubclass(exc_type, (asyncio.CancelledError, SocketTimeoutError)):

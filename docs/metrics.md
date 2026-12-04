@@ -1,8 +1,8 @@
 # Metrics and tuning
 
-Metrics are disabled by default. The driver keeps no global registry and does
-not depend on a metrics exporter. Each `Connection` owns the metrics for its
-most recent query, and each `Pool` owns its acquisition counters.
+Client timings are disabled by default. The driver keeps no global registry
+and does not depend on a metrics exporter. Each `Connection` owns the metrics
+for its most recent query, and each `Pool` owns its acquisition counters.
 
 ## 1. Timing model and collection points
 
@@ -194,6 +194,22 @@ fit the monitoring system. The values above are intentionally raw driver
 measurements.
 
 ## 6. Cross-checking server measurements
+
+`Connection.last_query.profile_events` maps native ClickHouse event names to
+integer values, independently of the client timing metrics. The driver uses only
+server-streamed query totals (`thread_id = 0`), summing `increment` events and
+keeping the maximum observed value for `gauge` events. Unknown event types are
+ignored. The mapping starts empty for each query, and stays empty if the server
+sends no events (for example, with `send_profile_events` disabled). If a decoded
+profile event block cannot be aggregated, `profile_events` becomes `None` for
+the rest of that query rather than exposing incomplete totals. For streaming
+results, consume the result to the end to see all reported events. A complete
+terminal SQL error still raises an exception but leaves any usable profile
+events received before the error available through `last_query`.
+
+The driver issues no additional query. These are the values reported on the
+wire, not the final `system.query_log.ProfileEvents`: ClickHouse can do work
+that it does not include in the profile event packets sent to the client.
 
 Compare the client values with server-side facts before changing the driver:
 

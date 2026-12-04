@@ -1,9 +1,12 @@
+import logging
 from collections.abc import AsyncGenerator
 from typing import Optional
 
-from asynch.proto.block import BlockStreamProfileInfo
+from asynch.proto.block import BaseBlock, BlockStreamProfileInfo
 from asynch.proto.progress import Progress
 from asynch.proto.streams.buffered import BufferedReader
+
+logger = logging.getLogger(__name__)
 
 
 class ClientTimings:
@@ -205,12 +208,59 @@ class QueryInfo:
         client_timings: Optional[ClientTimings] = None,
     ):
         self.profile_info = BlockStreamProfileInfo(reader)
+        self.profile_events: Optional[dict[str, int]] = {}
         self.progress = Progress(reader)
         self.elapsed = 0
         self.client_timings = client_timings
 
     def store_profile(self, profile_info):
         self.profile_info = profile_info
+
+    def store_profile_events(self, block: BaseBlock):
+        if self.profile_events is None:
+            return
+        try:
+            self._merge_profile_events(block, self.profile_events)
+        except (AttributeError, LookupError, RuntimeError, TypeError, ValueError) as exc:
+            # The block was decoded, but reporting partial totals would be misleading.
+            self.profile_events = None
+            logger.warning("Cannot aggregate server profile events: %s", exc)
+
+    @staticmethod
+    def _merge_profile_events(block: BaseBlock, events: dict[str, int]):
+        schema = block.columns_with_types
+        if not schema and block.num_rows == 0:
+            return
+        columns = {name: i for i, (name, _) in enumerate(schema)}
+        if len(columns) != len(schema):
+            raise ValueError("Duplicate profile event columns")
+
+        thread_index = columns["thread_id"]
+        name_index = columns["name"]
+        kind_index = columns["type"]
+        value_index = columns["value"]
+        for row in block.get_rows():
+            if not isinstance(row, (tuple, list)) or len(row) != len(schema):
+                raise ValueError("Invalid profile event row")
+            thread_id = row[thread_index]
+            if type(thread_id) is not int:
+                raise ValueError("Invalid profile event thread_id")
+            if thread_id != 0:
+                continue
+
+            kind = row[kind_index]
+            if not isinstance(kind, str):
+                raise ValueError("Invalid profile event type")
+            if kind not in ("increment", "gauge"):
+                continue
+
+            name, value = row[name_index], row[value_index]
+            if not isinstance(name, str) or not name or type(value) is not int:
+                raise ValueError("Invalid profile event name or value")
+            if kind == "increment":
+                events[name] = events.get(name, 0) + value
+            else:
+                events[name] = max(events.get(name, value), value)
 
     def store_progress(self, progress):
         if self.progress:
