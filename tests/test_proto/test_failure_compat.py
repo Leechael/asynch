@@ -105,7 +105,7 @@ async def test_complete_server_error_reuses_connection_without_tracking_failed_u
     assert conn.database == original_database
     assert conn.connected and not conn.is_query_executing
     assert conn._metrics_query_sent_at is None
-    assert (conn.last_query is None) == (method == "execute")
+    assert conn.last_query is None
     assert conn.writer.writer is stream
     stream.close.assert_not_called()
 
@@ -163,6 +163,7 @@ async def test_query_without_complete_response_disconnects(method, failure):
         await _execute_and_consume(conn, method, "USE unconfirmed_database")
 
     assert conn.database == original_database
+    assert conn.last_query is None
     assert not conn.connected and not conn.is_query_executing
     stream.close.assert_called_once()
 

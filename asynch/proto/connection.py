@@ -942,6 +942,7 @@ class Connection:
                     await asyncio.sleep(0)
                 yield packet
         except (Exception, asyncio.CancelledError, KeyboardInterrupt) as exc:
+            self.reset_last_query()
             if not self._is_reusable_query_error(exc):
                 if isinstance(exc, (asyncio.CancelledError, SocketTimeoutError)):
                     self.terminate()
