@@ -153,6 +153,45 @@ async def test_set_stream_results_context(conn, method, data, expected, insert_s
     assert result == expected
 
 
+@pytest.mark.no_clickhouse
+@pytest.mark.parametrize("max_row_buffer", [None, 0, 64])
+@pytest.mark.parametrize("max_block_size", [None, 128])
+def test_prepare_stream_results_context_settings(max_row_buffer, max_block_size):
+    conn = Connection()
+    cursor = conn.cursor()
+    settings = {"readonly": 1}
+    if max_block_size is not None:
+        settings["max_block_size"] = max_block_size
+    original_settings = settings.copy()
+    options = {"stream_results": True, "settings": settings}
+    if max_row_buffer is not None:
+        options["max_block_size"] = max_row_buffer
+
+    execute, kwargs = cursor._prepare(Context(execution_options=options))
+
+    expected_settings = original_settings.copy()
+    if max_row_buffer:
+        expected_settings["max_block_size"] = max_row_buffer
+    assert execute == conn._connection.execute_iter
+    assert kwargs["settings"] == expected_settings
+    assert settings == original_settings
+
+
+@pytest.mark.no_clickhouse
+def test_prepare_stream_results_cursor_settings():
+    cursor = Connection().cursor()
+    settings = {"max_block_size": 128, "max_threads": 1}
+    cursor.set_settings(settings)
+    cursor.set_stream_results(True, 64)
+
+    _, buffered = cursor._prepare()
+    cursor.set_stream_results(True, 0)
+    _, unbuffered = cursor._prepare()
+
+    assert buffered["settings"] == {"max_block_size": 64, "max_threads": 1}
+    assert unbuffered["settings"] == settings == {"max_block_size": 128, "max_threads": 1}
+
+
 settings_test_params = dict(
     argnames="local_param_name, statement, expected, expected_exc_dict, settings",
     argvalues=[
