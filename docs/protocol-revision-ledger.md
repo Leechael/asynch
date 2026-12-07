@@ -1,8 +1,8 @@
 # ClickHouse Native Protocol Revision Ledger
 
 This ledger tracks native protocol revisions after the previous `asynch`
-baseline (`54468`) through `54491`. The client still advertises `54483` by
-default. The reader follows the per-column kinds that the server actually sends.
+baseline (`54468`) through the default client revision (`54492`). The reader
+follows the per-column kinds that the server actually sends.
 
 Primary sources:
 
@@ -20,7 +20,7 @@ Primary sources:
 | 54470 | `DBMS_MIN_PROTOCOL_VERSION_WITH_CHUNKED_PACKETS` | Addendum writes client send/receive chunked capability strings. Server hello includes server send/receive chunked capability strings. Default negotiation can remain `notchunked`. | both | Implemented | Boundary tests for addendum write and hello read alignment |
 | 54471 | `DBMS_MIN_REVISION_WITH_VERSIONED_PARALLEL_REPLICAS_PROTOCOL` | Server hello includes parallel replicas protocol version. Client addendum includes supported parallel replicas protocol version. | both | Implemented | Boundary tests for hello/addendum below and at the gate |
 | 54472 | `DBMS_MIN_PROTOCOL_VERSION_WITH_INTERSERVER_EXTERNALLY_GRANTED_ROLES` | Query packet includes serialized externally granted roles before the interserver secret hash. Normal client queries send an empty roles string. | client to server | Implemented | Boundary tests for query packet layout below and at the gate |
-| 54473 | `DBMS_MIN_REVISION_WITH_V2_DYNAMIC_AND_JSON_SERIALIZATION` | No native TCP read/write branch found in the current reference checkout outside the protocol constant. | none | Accounted, no client-visible change | Constant parity test and ledger entry |
+| 54473 | `DBMS_MIN_REVISION_WITH_V2_DYNAMIC_AND_JSON_SERIALIZATION` | NativeWriter selects Dynamic and structured JSON V2 instead of V1, omitting the historical maximum type/path count from their structure prefixes. | server to client | Reads the explicit prefix; writes compatible Dynamic V1 and JSON text or V1 for older servers | Real Native queries and inserts on both sides of the gate |
 | 54474 | `DBMS_MIN_REVISION_WITH_SERVER_SETTINGS` | Server hello includes settings serialized as strings with flags. Client must consume them to keep the stream aligned. | server to client | Implemented | Boundary tests for hello read alignment with empty and non-empty settings |
 | 54475 | `DBMS_MIN_REVISION_WITH_QUERY_AND_LINE_NUMBERS` | `ClientInfo` appends `script_query_number` and `script_line_number`. | client to server | Implemented | Boundary tests for `ClientInfo.write` below and at the gate |
 | 54476 | `DBMS_MIN_REVISON_WITH_JWT_IN_INTERSERVER` | `ClientInfo` appends an optional JWT marker/string for interserver queries. Normal client queries send marker `0`. | client to server | Implemented | Boundary tests for `ClientInfo.write` below and at the gate |
@@ -39,6 +39,7 @@ Primary sources:
 | 54489 | `DBMS_MIN_REVISION_WITH_CURRENT_AGGREGATION_VARIANT_SELECTION_METHOD` | Distributed connections disable two-level aggregation when a peer predates compatible method selection. The cutoff is `54489` in 26.8.57.3 LTS and `54497` in 26.11.12.3 stable. | interserver only | Accounted: LTS milestone recorded, no direct-client framing change | Source check on both tags |
 | 54490 | `DBMS_MIN_REVISION_WITH_HTTP_HANDLER_IN_CLIENT_INFO` | HTTP `ClientInfo` adds `http_handler_name` and `http_request_url`; TCP `ClientInfo` omits both. | HTTP-origin `ClientInfo` only | Accounted: no TCP fields | Byte alignment at the gate and a real TCP query at `54491` |
 | 54491 | `DBMS_MIN_REVISION_WITH_QUANTILE_DETERMINISTIC_SKIP_DEGREE` | Version 1 of the `quantileDeterministic` aggregate state appends its `UInt8` skip degree after the samples; version 0 omits it. | Native aggregate state payload | Unsupported on both sides of the gate; supported aggregate states are unchanged | Source check; no expansion of state support |
+| 54492 | `DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION` | Native String streams carry cumulative little-endian UInt64 byte offsets, then concatenated bytes. Some internal String streams keep default serialization. | both | Implemented on the negotiated revision | Independent real server SELECT and Native INSERT validation below and at the gate; exact and malformed wire fixtures |
 
 ## Direct TCP evidence for 54482 and 54483
 
@@ -152,6 +153,26 @@ not by a terminal client. The `54491` state version is selected by
 writes the trailing skip degree. Finalized quantile values are not aggregate
 states and are unaffected.
 
-The higher-revision TCP tests raise the `CLIENT_REVISION` cap only within
-pytest to exercise real negotiation, SELECT, and ordinary INSERT. There is no
-production opt-in for revisions beyond the advertised cap.
+## Native String size streams (54492)
+
+[NativeWriter (26.8.57.3)](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/Formats/NativeWriter.cpp)
+and [NativeReader (26.11.12.3)](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Formats/NativeReader.cpp)
+select the layout from the negotiated revision, not the custom-kind flag. An
+`N`-item String stream writes `N` little-endian `UInt64` cumulative byte offsets
+from zero, then the concatenated bytes. Empty values repeat the previous offset;
+there are no separators or terminators. Below `54492`, each value is still
+length-prefixed. This is independent of the `54473` Dynamic/JSON structure prefix.
+
+The layout applies to ordinary nested String streams, including compact Sparse
+or Replicated values, Dynamic alternatives (including the outer SharedVariant
+blob stream) and ordinary String data in structured JSON paths. FixedString,
+LowCardinality dictionary keys, JSON-as-text (mode 1), JSON shared-data map
+entries, and protocol metadata strings keep their existing wire formats. Log
+and ProfileEvents blocks use the same layout as ordinary blocks; their packet
+headers do not change. This does not add support for typed paths in structured
+JSON or interpretation of opaque shared-data values.
+
+The reader validates each offset batch and reads each value without allocating a
+second full-column payload. It enforces the Native row limit as a String offset
+count limit and the upstream `2^48`-byte total payload limit, without allocating
+from the declared total. Revisions higher than `54492` remain capped.

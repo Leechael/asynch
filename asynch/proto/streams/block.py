@@ -50,6 +50,10 @@ class BlockWriter:
                     col_type,
                     items,
                     types_check=block.types_check,
+                    string_with_size_stream=(
+                        revision
+                        >= constants.DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION
+                    ),
                 )
 
         await self.finalize()
@@ -98,6 +102,10 @@ class BlockReader:
                     column_type,
                     n_rows,
                     has_custom_serialization=has_custom_serialization,
+                    string_with_size_stream=(
+                        revision
+                        >= constants.DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION
+                    ),
                 )
                 if n_rows:
                     data.append(column)

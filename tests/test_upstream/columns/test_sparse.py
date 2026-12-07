@@ -101,6 +101,7 @@ async def test_sparse_nullable_roundtrip(conn):
 
 _REPLICATED = constants.DBMS_MIN_REVISION_WITH_REPLICATED_SERIALIZATION
 _NULLABLE_SPARSE = constants.DBMS_MIN_REVISION_WITH_NULLABLE_SPARSE_SERIALIZATION
+_STRING_SIZE_STREAM = constants.DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION
 
 
 @asynccontextmanager
@@ -126,9 +127,9 @@ def _observe_native_kinds(monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize("revision", [_REPLICATED - 1, _REPLICATED])
+@pytest.mark.parametrize("revision", [_REPLICATED - 1, _REPLICATED, _STRING_SIZE_STREAM])
 async def test_native_replicated_result(config, revision, monkeypatch):
-    async with _native_connection(config, revision, _REPLICATED) as conn:
+    async with _native_connection(config, revision, max(revision, _REPLICATED)) as conn:
         setting_exists = await execute(
             conn,
             """
@@ -149,16 +150,16 @@ async def test_native_replicated_result(config, revision, monkeypatch):
         )
         assert data == [(str(i) * 16, tail) for i in range(2) for tail in (3, 5, 7)]
         assert (("String", False, (SerializationKind.REPLICATED,)) in seen) == (
-            revision == _REPLICATED
+            revision >= _REPLICATED
         )
         seen.clear()
         assert await execute(conn, "SELECT 'next' AS wide") == [("next",)]
         assert not seen
 
 
-@pytest.mark.parametrize("revision", [_NULLABLE_SPARSE - 1, _NULLABLE_SPARSE])
+@pytest.mark.parametrize("revision", [_NULLABLE_SPARSE - 1, _NULLABLE_SPARSE, _STRING_SIZE_STREAM])
 async def test_native_nullable_sparse_result(config, revision, monkeypatch):
-    async with _native_connection(config, revision, _NULLABLE_SPARSE) as conn:
+    async with _native_connection(config, revision, max(revision, _NULLABLE_SPARSE)) as conn:
         table = f"native_nullable_sparse_{uuid4().hex}"
         settings = await execute(
             conn,
@@ -201,7 +202,7 @@ async def test_native_nullable_sparse_result(config, revision, monkeypatch):
             nullable_uint8 = ("UInt8", True, (SerializationKind.SPARSE,))
             assert seen.count(nullable_uint8) == (1 if revision < _NULLABLE_SPARSE else 3)
 
-            # At 54483 this retains Sparse inside Replicated, unlike the 54482 payload.
+            # From 54483 this retains Sparse inside Replicated, unlike the 54482 payload.
             setting_exists = await execute(
                 conn,
                 """
@@ -218,7 +219,7 @@ async def test_native_nullable_sparse_result(config, revision, monkeypatch):
                 """,
                 ) == [(wide, tail) for _n, wide in values for tail in (3, 5, 7)]
                 kinds = (SerializationKind.REPLICATED,)
-                if revision == _NULLABLE_SPARSE:
+                if revision >= _NULLABLE_SPARSE:
                     kinds = (SerializationKind.SPARSE, *kinds)
                 assert ("String", True, kinds) in seen
             seen.clear()

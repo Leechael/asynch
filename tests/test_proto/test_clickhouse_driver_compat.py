@@ -248,8 +248,10 @@ def test_upstream_protocol_revision_matches_clickhouse_driver_0_2_10():
     assert constants.DBMS_MIN_REVISION_WITH_COMPRESSED_LOGS_PROFILE_EVENTS_COLUMNS == 54481
     assert constants.DBMS_MIN_REVISION_WITH_REPLICATED_SERIALIZATION == 54482
     assert constants.DBMS_MIN_REVISION_WITH_NULLABLE_SPARSE_SERIALIZATION == 54483
+    assert constants.DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION == 54492
     assert (
-        constants.CLIENT_REVISION == constants.DBMS_MIN_REVISION_WITH_NULLABLE_SPARSE_SERIALIZATION
+        constants.CLIENT_REVISION
+        == constants.DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION
     )
 
 
@@ -460,7 +462,7 @@ async def test_upstream_receive_hello_tracks_used_revision():
     await conn.receive_hello()
 
     assert conn.server_info.revision == 54483
-    assert conn.server_info.used_revision == constants.CLIENT_REVISION
+    assert conn.server_info.used_revision == 54483
     assert conn.reader.position == conn.reader.current_buffer_size
 
 

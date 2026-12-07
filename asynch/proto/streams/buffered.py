@@ -2,7 +2,7 @@ import asyncio
 import struct
 from asyncio import StreamReader, StreamWriter
 from time import perf_counter
-from typing import Optional
+from typing import Optional, Union
 
 import leb128
 
@@ -50,7 +50,7 @@ class BufferedWriter:
             except asyncio.TimeoutError as exc:
                 raise SocketTimeoutError("Socket write timed out") from exc
 
-    async def write_bytes(self, data: bytes):
+    async def write_bytes(self, data: Union[bytes, bytearray, memoryview]):
         self.buffer.extend(data)
         self.position += len(data)
         if self.position >= self.max_buffer_size:

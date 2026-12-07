@@ -233,6 +233,78 @@ async def test_zero_row_custom_metadata_does_not_consume_next_column_or_state_pr
     )
 
 
+_STRING_SIZE_REVISION = 54492
+
+
+@pytest.mark.parametrize("revision", [54491, _STRING_SIZE_REVISION])
+@pytest.mark.parametrize("as_bytes", [False, True])
+async def test_native_string_layout_at_negotiated_revision(revision, as_bytes):
+    conn = make_revision_connection(revision)
+    conn.server_info.revision = 54497
+    conn.context.client_settings = {"strings_as_bytes": as_bytes, "strings_encoding": "utf-8"}
+    values = [(b"",), ("€".encode(),), (b"\xff\x00",), (b"x\x00y",)]
+    native_values = values if as_bytes else [("",), ("€",), (b"\xff\x00",), ("x\x00y",)]
+    wire = (
+        struct.pack("<4Q", 0, 3, 5, 8) + b"\xe2\x82\xac\xff\x00x\x00y"
+        if revision == _STRING_SIZE_REVISION
+        else b"\x00\x03\xe2\x82\xac\x02\xff\x00\x03x\x00y"
+    )
+    payload = await _serialized_block(
+        revision, 4, ("v", "String", b"\x00" + wire), ("tail", "UInt8", b"\x00\x01\x02\x03\x04")
+    )
+    reader = make_buffered_reader(payload)
+    reader.buffer_max_size = 3  # Offsets and values can straddle any buffer boundary.
+    block = await BlockReader(reader, conn.writer, conn.context).read()
+    expected = [(value, i) for i, (value,) in enumerate(native_values, 1)]
+    assert block.get_rows() == expected
+    await assert_reader_exhausted(reader)
+
+    writer = BufferedWriter()
+    await BlockWriter(reader, writer, conn.context).write(
+        RowOrientedBlock([("v", "String"), ("tail", "UInt8")], expected)
+    )
+    assert bytes(writer.buffer) == payload
+
+
+async def test_native_size_stream_uses_compact_nullable_sparse_count():
+    stack = b"\x01\x05\x03\x00\x01\x03"
+    replication = b"\x04\x01\x01\x00\x01\x00\x02"
+    compact = b"\x01" + _end_of_sparse(0) + struct.pack("<Q", 2) + b"ab"
+    assert await _read_serialized_block(
+        _STRING_SIZE_REVISION,
+        4,
+        ("v", "Nullable(String)", stack + replication + compact),
+        ("all_null", "Nullable(String)", b"\x01\x01" + _end_of_sparse(4)),
+        ("tail", "UInt8", b"\x00\x01\x02\x03\x04"),
+    ) == [("ab", None, 1), (None, None, 2), ("ab", None, 3), (None, None, 4)]
+
+
+async def test_native_string_size_stream_checks_offsets_across_batches(monkeypatch):
+    monkeypatch.setattr("asynch.proto.columns.stringcolumn._OFFSETS_PER_BATCH", 2)
+    wire = b"\x00" + struct.pack("<3Q", 0, 3, 4) + b"abcx"
+    assert await _read_serialized_block(
+        _STRING_SIZE_REVISION, 3, ("v", "String", wire), ("tail", "UInt8", b"\x00\x01\x02\x03")
+    ) == [("", 1), ("abc", 2), ("x", 3)]
+    descending = b"\x00" + struct.pack("<3Q", 0, 3, 2)
+    with pytest.raises(DataError, match="String offsets.*decreas"):
+        await _read_serialized_block(_STRING_SIZE_REVISION, 3, ("v", "String", descending))
+
+
+@pytest.mark.parametrize(
+    "rows,wire,message",
+    [
+        (2, struct.pack("<Q", 2) + b"\x01", "Truncated Native String offsets"),
+        (2, struct.pack("<2Q", 2, 1), "String offsets.*decreas"),
+        (1, struct.pack("<Q", 1 << 63), "String payload.*limit"),
+        (2, struct.pack("<2Q", 0, 2) + b"x", "Truncated Native String payload"),
+        (1_000_000_001, b"", "String offset count.*limit"),
+    ],
+)
+async def test_invalid_native_string_size_stream(rows, wire, message):
+    with pytest.raises(DataError, match=message):
+        await _read_serialized_block(_STRING_SIZE_REVISION, rows, ("v", "String", b"\x00" + wire))
+
+
 @pytest.mark.parametrize(
     "revision, spec, wire, message",
     [
@@ -277,17 +349,30 @@ async def test_invalid_native_serialization(revision, spec, wire, message):
         await _read_serialized_block(revision, 1, ("v", spec, wire))
 
 
-async def test_malformed_native_serialization_disconnects_before_next_query():
+@pytest.mark.parametrize(
+    "revision,rows,spec,wire,message",
+    [
+        (_REPLICATED_REVISION, 1, "UInt8", b"\x01\x04\x01\x03", "Replicated.*index width"),
+        (
+            _STRING_SIZE_REVISION,
+            2,
+            "String",
+            b"\x00" + struct.pack("<2Q", 2, 1),
+            "String offsets.*decreas",
+        ),
+    ],
+)
+async def test_malformed_native_serialization_disconnects_before_next_query(
+    revision, rows, spec, wire, message
+):
     conn, source, stream = _query_connection()
-    conn.server_info.used_revision = _REPLICATED_REVISION
-    malformed = await _serialized_block(
-        _REPLICATED_REVISION, 1, ("v", "UInt8", b"\x01\x04\x01\x03")
-    )
+    conn.server_info.used_revision = revision
+    malformed = await _serialized_block(revision, rows, ("v", spec, wire))
     source.feed_data(
         bytes([ServerPacket.DATA, 0]) + malformed + bytes([ServerPacket.END_OF_STREAM])
     )
 
-    with pytest.raises(DataError, match="Replicated.*index width"):
+    with pytest.raises(DataError, match=message):
         await conn.execute("SELECT malformed")
     assert not conn.connected and not conn.is_query_executing
     stream.close.assert_called_once()

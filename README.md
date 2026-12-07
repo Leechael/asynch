@@ -30,10 +30,10 @@ continues that work with a practical compatibility goal:
 
 This branch contains substantial changes compared with the original project:
 
-- Native protocol support has been advanced through revision `54483`, including
-  newer handshake/addendum fields, query/client info fields, profile/progress
-  packets, server logs, compressed log/profile-event packets, parallel replica
-  protocol fields, and out-of-order aggregation bucket metadata.
+- Native protocol support has been advanced through revision `54492`, including
+  newer handshake/addendum and query/client info fields, profile/progress
+  packets, compressed logs and profile events, parallel replica protocol fields,
+  out-of-order aggregation bucket metadata, and String size streams.
 - Query parameter handling now covers both local substitution and ClickHouse
   server-side parameters when the server revision supports them.
 - Date and DateTime escaping has been tightened, including DateTime64

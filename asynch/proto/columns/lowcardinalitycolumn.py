@@ -6,7 +6,8 @@ from .intcolumn import UInt8Column, UInt16Column, UInt32Column, UInt64Column
 
 def create_low_cardinality_column(spec, column_by_spec_getter, column_options):
     inner = spec[15:-1]
-    nested = column_by_spec_getter(inner)
+    # Native dictionaries use the default nested serialization, even at newer revisions.
+    nested = column_by_spec_getter(inner, force_legacy_strings=True)
     return LowCardinalityColumn(nested, **column_options)
 
 
