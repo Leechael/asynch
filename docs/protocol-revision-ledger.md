@@ -1,9 +1,8 @@
 # ClickHouse Native Protocol Revision Ledger
 
 This ledger tracks native protocol revisions after the previous `asynch`
-baseline (`54468`) through the advertised client revision (`54483`).
-The two serialization revisions are reachable on a direct TCP connection.
-The reader follows the per-column kinds that the server actually sends.
+baseline (`54468`) through `54491`. The client still advertises `54483` by
+default. The reader follows the per-column kinds that the server actually sends.
 
 Primary sources:
 
@@ -32,6 +31,14 @@ Primary sources:
 | 54481 | `DBMS_MIN_REVISION_WITH_COMPRESSED_LOGS_PROFILE_EVENTS_COLUMNS` | Log/profile-events/table-columns blocks may be read through the compressed block stream. No payload shape change for ordinary data blocks. | server to client | Implemented | Unit coverage for packet routing when compression is disabled; integration smoke with logs/profile events |
 | 54482 | `DBMS_MIN_REVISION_WITH_REPLICATED_SERIALIZATION` | `NativeWriter` preserves replicated columns instead of expanding them. The replicated kind stack and index/payload framing are visible in terminal result blocks. | server to client | Implemented: Replicated decoding, including Replicated over Sparse | Direct TCP coverage below and at `54482`; wire fixtures for index widths, nested state, and malformed payloads |
 | 54483 | `DBMS_MIN_REVISION_WITH_NULLABLE_SPARSE_SERIALIZATION` | `NativeWriter` preserves Sparse for top-level `Nullable(T)` instead of expanding it. Sparse gaps represent `NULL` and the compact payload has no null-map bytes. | server to client | Implemented: Nullable Sparse decoding, including tuple children sent below the gate | Direct TCP coverage below and at `54483`; wire fixtures for null gaps, zero values, all-null data, and alignment |
+| 54484 | `DBMS_MIN_PROTOCOL_VERSION_WITH_PROGRESS_IN_ASYNC_INSERT` | Server can send an existing-format `Progress` packet when an asynchronous INSERT finishes, before its final profile events. | server to client | Already handled by the INSERT response loop; no new decoder or framing | Real asynchronous native INSERT below and at the gate; check packet order and same-connection reuse |
+| 54485 | `DBMS_MIN_REVISION_WITH_CLIENT_AGENT_IN_CLIENT_INFO` | `ClientInfo` appends `client_agent` after the optional JWT. | client to server | Implemented: empty string, no environment detection | Byte boundary tests and a real TCP query |
+| 54486 | `DBMS_MIN_PROTOCOL_VERSION_WITH_INTERNAL_QUERY_FLAG` | `ClientInfo` appends the `is_internal` boolean. | client to server | Implemented: false for a terminal client | Byte boundary tests and a real TCP query |
+| 54487 | `DBMS_MIN_REVISION_WITH_INTERSERVER_SECRET_TABLES_STATUS` | An interserver `TablesStatusRequest` carries a cluster-secret hash before the request body. | interserver only | Accounted: `asynch` does not send `TablesStatusRequest` | Source check; no direct-client bytes |
+| 54488 | `DBMS_MIN_PROTOCOL_VERSION_WITH_INTERSERVER_CURRENT_ROLES` | `ClientInfo` appends an optional role list; its presence byte is required even for an initial TCP query. | client to server | Implemented: absent marker `0` | Byte boundary tests and a real TCP query |
+| 54489 | `DBMS_MIN_REVISION_WITH_CURRENT_AGGREGATION_VARIANT_SELECTION_METHOD` | Distributed connections disable two-level aggregation when a peer predates compatible method selection. The cutoff is `54489` in 26.8.57.3 LTS and `54497` in 26.11.12.3 stable. | interserver only | Accounted: LTS milestone recorded, no direct-client framing change | Source check on both tags |
+| 54490 | `DBMS_MIN_REVISION_WITH_HTTP_HANDLER_IN_CLIENT_INFO` | HTTP `ClientInfo` adds `http_handler_name` and `http_request_url`; TCP `ClientInfo` omits both. | HTTP-origin `ClientInfo` only | Accounted: no TCP fields | Byte alignment at the gate and a real TCP query at `54491` |
+| 54491 | `DBMS_MIN_REVISION_WITH_QUANTILE_DETERMINISTIC_SKIP_DEGREE` | Version 1 of the `quantileDeterministic` aggregate state appends its `UInt8` skip degree after the samples; version 0 omits it. | Native aggregate state payload | Unsupported on both sides of the gate; supported aggregate states are unchanged | Source check; no expansion of state support |
 
 ## Direct TCP evidence for 54482 and 54483
 
@@ -113,3 +120,38 @@ metadata before reading any state prefix and follows the child kind even below
 their nested payloads have type-specific state but no Tuple-style child-kind
 metadata. Client writes already use default serialization; neither gate
 requires a new client write format.
+
+## Direct TCP handling for 54484–54491
+
+The gate sources are pinned to [26.8.57.3 LTS](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/Core/ProtocolDefines.h)
+and [26.11.12.3 stable](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Core/ProtocolDefines.h).
+Both versions' `ClientInfo::write` and `ClientInfo::read`
+([LTS](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/Interpreters/ClientInfo.cpp),
+[stable](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Interpreters/ClientInfo.cpp))
+place the `54485`, `54486`, and `54488` fields in that order after the JWT
+marker and any JWT payload, before the query settings. Gate `54490` is inside
+only the HTTP interface branch, not part of this TCP suffix.
+
+For a native INSERT queued with `async_insert=1` and `wait_for_async_insert=1`,
+`TCPHandler::processInsertQuery`
+([LTS](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/Server/TCPHandler.cpp),
+[stable](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Server/TCPHandler.cpp))
+sends the final `Progress` starting at `54484`, then reports profile events.
+[ClickHouse #103148](https://github.com/ClickHouse/ClickHouse/pull/103148)
+introduced the gate to preserve older clients' INSERT packet expectations.
+`asynch` already drains `Progress` and `ProfileEvents` through `EndOfStream`
+after sending the data and the empty block. Real TCP tests compare `54483` and
+`54484`, read the inserted rows on the same connection, and check the presence
+and order of packets rather than assuming nonzero counters or exactly one
+`ProfileEvents` packet.
+
+The aggregation cutoff is checked by the server's distributed connections,
+not by a terminal client. The `54491` state version is selected by
+[`AggregateFunctionQuantile::getVersionFromRevision`](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/AggregateFunctions/AggregateFunctionQuantile.h);
+[`ReservoirSamplerDeterministic`](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/AggregateFunctions/ReservoirSamplerDeterministic.h)
+writes the trailing skip degree. Finalized quantile values are not aggregate
+states and are unaffected.
+
+The higher-revision TCP tests raise the `CLIENT_REVISION` cap only within
+pytest to exercise real negotiation, SELECT, and ordinary INSERT. There is no
+production opt-in for revisions beyond the advertised cap.
