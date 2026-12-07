@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+      - 'feat/native-protocol-*'
   workflow_dispatch:
 
 concurrency:
@@ -43,44 +44,40 @@ jobs:
           - name: latest
             python: "3.9"
             os: ubuntu-24.04
-            clickhouse: clickhouse/clickhouse-server:latest
-            min_server_revision: "54483"
-            required_types: JSON,Variant,Dynamic,QBit,BFloat16,Time
           - name: latest
             python: "3.13"
-            clickhouse: clickhouse/clickhouse-server:latest
-            min_server_revision: "54483"
-            required_types: JSON,Variant,Dynamic,QBit,BFloat16,Time
           - name: latest
             python: "3.14"
-            clickhouse: clickhouse/clickhouse-server:latest
-            min_server_revision: "54483"
-            required_types: JSON,Variant,Dynamic,QBit,BFloat16,Time
+          # These are DBMS_TCP_PROTOCOL_VERSION values, not VERSION_REVISION.
           - name: 24.3-lts
             python: "3.13"
-            clickhouse: clickhouse/clickhouse-server:24.3
-            server_revision: "54467"
+            tag: "24.3"
+            server_tcp_revision: "54467"
           - name: 25.3-lts
             python: "3.13"
-            clickhouse: clickhouse/clickhouse-server:25.3
-            server_revision: "54476"
+            tag: "25.3"
+            server_tcp_revision: "54476"
+          - name: 26.3.77.6-lts
+            python: "3.13"
+            tag: "26.3.77.6"
+            server_tcp_revision: "54484"
+          - name: 26.8.57.3-lts
+            python: "3.13"
+            tag: "26.8.57.3"
+            server_tcp_revision: "54492"
+          - name: 26.11.12.3-stable
+            python: "3.13"
+            tag: "26.11.12.3"
+            server_tcp_revision: "54497"
           - name: latest-client-54468
             python: "3.13"
-            clickhouse: clickhouse/clickhouse-server:latest
-            min_server_revision: "54483"
             client_revision: "54468"
-            dsn: clickhouse://default:@127.0.0.1:9000/default?client_revision=54468
-            required_types: JSON,Variant,Dynamic,QBit,BFloat16,Time
           - name: latest-client-54476
             python: "3.13"
-            clickhouse: clickhouse/clickhouse-server:latest
-            min_server_revision: "54483"
             client_revision: "54476"
-            dsn: clickhouse://default:@127.0.0.1:9000/default?client_revision=54476
-            required_types: JSON,Variant,Dynamic,QBit,BFloat16,Time
     services:
       clickhouse:
-        image: ${{ matrix.clickhouse }}
+        image: clickhouse/clickhouse-server:${{ matrix.tag || 'latest' }}
         env:
           CLICKHOUSE_SKIP_USER_SETUP: "1"
         ports:
@@ -92,10 +89,10 @@ jobs:
           --health-retries 20
     env:
       ASYNCH_CLIENT_REVISION: ${{ matrix.client_revision }}
-      ASYNCH_EXPECT_SERVER_REVISION: ${{ matrix.server_revision }}
-      ASYNCH_MIN_SERVER_REVISION: ${{ matrix.min_server_revision }}
-      ASYNCH_REQUIRED_TYPE_FAMILIES: ${{ matrix.required_types }}
-      CLICKHOUSE_DSN: ${{ matrix.dsn }}
+      ASYNCH_EXPECT_SERVER_REVISION: ${{ matrix.server_tcp_revision }}
+      ASYNCH_MIN_SERVER_REVISION: ${{ !matrix.tag && '54483' || '' }}
+      ASYNCH_REQUIRED_TYPE_FAMILIES: ${{ !matrix.tag && 'JSON,Variant,Dynamic,QBit,BFloat16,Time' || '' }}
+      CLICKHOUSE_DSN: ${{ matrix.client_revision && format('clickhouse://default:@127.0.0.1:9000/default?client_revision={0}', matrix.client_revision) || '' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6

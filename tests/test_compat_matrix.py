@@ -5,9 +5,12 @@ import pytest
 
 from asynch.connection import Connection
 from asynch.errors import SocketTimeoutError
+from asynch.proto.constants import CLIENT_REVISION
 from tests.test_upstream.columns._helpers import execute
 
 pytestmark = pytest.mark.asyncio
+
+_BASELINE_CLIENT_REVISION = 54483
 
 
 def _connection_kwargs(config, **kwargs):
@@ -34,20 +37,25 @@ async def test_matrix_negotiates_expected_protocol_revision(config):
     if not any((expected, minimum, client_revision)):
         pytest.skip("compatibility matrix contract is only enabled by CI")
 
-    kwargs = _connection_kwargs(config)
-    if client_revision:
-        kwargs["client_revision"] = int(client_revision)
-    async with Connection(**kwargs) as conn:
-        await execute(conn, "SELECT 1")
-        server_revision = conn._connection.server_info.revision
-        used_revision = conn._connection.server_info.used_revision
+    # Use the suite DSN so the lower-revision cells also verify their actual override.
+    requested = int(client_revision) if client_revision else CLIENT_REVISION
+    attempts = [(requested, {})]
+    if expected and int(expected) > _BASELINE_CLIENT_REVISION:
+        # Keep the explicit baseline fallback checked when the default client cap moves.
+        attempts.append((_BASELINE_CLIENT_REVISION, {"client_revision": _BASELINE_CLIENT_REVISION}))
 
-    if expected:
-        assert server_revision == int(expected)
-    if minimum:
-        assert server_revision >= int(minimum)
-    if client_revision:
-        assert used_revision == min(server_revision, int(client_revision))
+    for requested, override in attempts:
+        async with Connection(dsn=config.dsn, **override) as conn:
+            assert await execute(conn, "SELECT 1") == [(1,)]
+            server_info = conn._connection.server_info
+
+        # The hello advertises the TCP protocol revision, not ClickHouse VERSION_REVISION.
+        server_tcp_revision = server_info.revision
+        if expected:
+            assert server_tcp_revision == int(expected)
+        if minimum:
+            assert server_tcp_revision >= int(minimum)
+        assert server_info.used_revision == min(server_tcp_revision, requested)
 
 
 @pytest.mark.latest_clickhouse
