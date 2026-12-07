@@ -4,6 +4,37 @@ This ledger tracks native protocol revisions after the previous `asynch`
 baseline (`54468`) through the default client revision (`54497`). The reader
 follows the per-column kinds that the server actually sends.
 
+## Supported Native TCP Protocol Versions
+
+`asynch` advertises `54497` by default and negotiates the lower of the client
+and server TCP revisions. `client_revision` can lower the client revision but
+cannot raise it past `54497`. These are native TCP protocol revisions, not
+ClickHouse build revisions (`VERSION_REVISION`).
+
+The table lists the ClickHouse image tags covered by [PR CI](../.github/workflows/ci.yml)
+and [nightly CI](../.github/workflows/compat-nightly.yml), not a minimum
+supported server version or a guarantee that every feature works at every
+revision.
+
+| ClickHouse image tag | Server TCP revision | Negotiated by default | CI coverage |
+| --- | ---: | ---: | --- |
+| `22.6` | `54455` | `54455` | Nightly |
+| `22.8` | `54460` | `54460` | Nightly |
+| `24.3` | `54467` | `54467` | PR |
+| `24.8` | `54469` | `54469` | Nightly |
+| `25.3` | `54476` | `54476` | PR |
+| `26.3.77.6` (LTS) | `54484` | `54484` | PR |
+| `26.8.57.3` (LTS) | `54492` | `54492` | PR |
+| `26.11.12.3` (stable) | `54497` | `54497` | PR |
+| `latest` (rolling) | Varies; CI requires at least `54483` | `min(server revision, 54497)` | PR and nightly |
+
+PR CI also exercises explicit `54468` and `54476` overrides against `latest`
+and `54483` against the three pinned 26.x servers. Native String size streams
+require a negotiated revision of `54492` or newer, and `INSERT … RETURNING`
+with separately uploaded Native blocks requires `54495` or newer.
+
+## Revision Details
+
 Primary sources:
 
 - `repos/ClickHouse/src/Core/ProtocolDefines.h`
