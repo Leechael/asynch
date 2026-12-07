@@ -199,6 +199,8 @@ class BufferedReader:
 
     async def read_fixed_str(self, length: int, as_bytes: bool = False):
         packet = await self.read_bytes(length)
+        if len(packet) != length:
+            raise OperationalError(f"Truncated string: expected {length} bytes, got {len(packet)}")
         if as_bytes:
             return bytes(packet)
         try:

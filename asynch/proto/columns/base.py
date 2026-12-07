@@ -1,60 +1,68 @@
-from struct import Struct
+from enum import IntEnum
+from struct import Struct, iter_unpack
 from struct import error as struct_error
 
-from ...errors import ColumnTypeMismatchException, StructPackException
+from ...errors import ColumnTypeMismatchException, DataError, OperationalError, StructPackException
 from ..streams.buffered import BufferedReader, BufferedWriter
 
 
-class CommonSerialization:
-    def __init__(self, column):
-        self.column = column
-
-    async def read_sparse(self, n_items):
-        return n_items
-
-    def apply_sparse(self, items):
-        return items
+class SerializationKind(IntEnum):
+    DEFAULT = 0
+    SPARSE = 1
+    REPLICATED = 3
 
 
-class SparseSerialization(CommonSerialization):
-    def __init__(self, column):
-        self.sparse_indexes = []
-        self.items_total = None
-        super().__init__(column)
+# The shorthand tags are not the same as the enum values in an explicit stack.
+_SERIALIZATION_TAGS = {
+    0: (SerializationKind.DEFAULT,),
+    1: (SerializationKind.DEFAULT, SerializationKind.SPARSE),
+    4: (SerializationKind.DEFAULT, SerializationKind.REPLICATED),
+}
+_SPARSE_END_OF_GRANULE = 1 << 62
+_INDEX_FORMATS = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}
 
-    async def read_sparse(self, n_items):
-        sparse_indexes = []
-        items_total = 0
-        non_default_items = 0
 
-        end_of_granule_flag = 1 << 62
-        end_of_granule = False
+async def _read_serialization_bytes(reader, size, field):
+    data = await reader.read_bytes(size)
+    if len(data) != size:
+        raise DataError(f"Truncated Native {field}")
+    return data
 
-        while not end_of_granule:
-            group_size = await self.column.reader.read_varint()
-            end_of_granule = group_size & end_of_granule_flag
-            group_size &= ~end_of_granule_flag
 
-            items_total += group_size + 1
-            if not end_of_granule:
-                non_default_items += 1
-                sparse_indexes.append(items_total)
+async def read_serialization_byte(reader, field):
+    return (await _read_serialization_bytes(reader, 1, field))[0]
 
-        self.sparse_indexes = sparse_indexes
-        self.items_total = items_total
 
-        return non_default_items
+async def _read_serialization_varuint(reader, field):
+    result = 0
+    for shift in range(0, 64, 7):
+        byte = await read_serialization_byte(reader, field)
+        if shift == 63 and byte > 1:
+            raise DataError(f"Invalid Native {field} VarUInt")
+        result |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return result
 
-    def apply_sparse(self, items):
-        default = self.column.null_value
-        if self.column.after_read_items:
-            default = self.column.after_read_items([default])[0]
 
-        rv = [default] * (self.items_total - 1)
-        for item_number, i in enumerate(self.sparse_indexes):
-            rv[i - 1] = items[item_number]
-
-        return rv
+async def _read_serialization_kinds(reader):
+    tag = await read_serialization_byte(reader, "serialization kind")
+    if tag == 5:
+        count = await _read_serialization_varuint(reader, "serialization kind count")
+        if not 1 <= count <= 3:
+            raise DataError(f"Invalid Native serialization kind count: {count}")
+        stack = tuple(await _read_serialization_bytes(reader, count, "serialization kind stack"))
+        valid = stack in _SERIALIZATION_TAGS.values() or stack == (
+            SerializationKind.DEFAULT,
+            SerializationKind.SPARSE,
+            SerializationKind.REPLICATED,
+        )
+        if not valid:
+            raise DataError(f"Unsupported Native serialization kind stack: {stack}")
+    else:
+        if tag not in _SERIALIZATION_TAGS:
+            raise DataError(f"Unsupported Native serialization kind tag: {tag}")
+        stack = _SERIALIZATION_TAGS[tag]
+    return stack[1:]  # The first element is always Default.
 
 
 class Column:
@@ -74,15 +82,13 @@ class Column:
         reader: BufferedReader,
         writer: BufferedWriter,
         types_check=False,
-        has_custom_serialization=False,
         **kwargs,
     ):
         self.writer = writer
         self.reader = reader
         self.nullable = False
         self.types_check_enabled = types_check
-        self.has_custom_serialization = has_custom_serialization
-        self.serialization = CommonSerialization(self)
+        self.serialization_kinds = ()
         self.input_null_as_default = False
         if "context" in kwargs:
             settings = kwargs["context"].client_settings
@@ -164,16 +170,87 @@ class Column:
     async def write_items(self, items):
         raise NotImplementedError
 
-    async def read_data(self, n_items):
-        n_items = await self.serialization.read_sparse(n_items)
+    async def read_serialization_kinds(self):
+        self.serialization_kinds = await _read_serialization_kinds(self.reader)
+
+    async def read_serialized_data(self, n_items):
+        if not self.serialization_kinds:
+            return await self.read_data(n_items)
+        if not n_items:
+            return ()
+
+        try:
+            return await self._read_serialized_data(n_items, self.serialization_kinds)
+        except (OperationalError, struct_error, OverflowError) as exc:
+            kind = SerializationKind(self.serialization_kinds[-1]).name.title()
+            raise DataError(f"Invalid Native {kind} payload: {exc}") from exc
+
+    async def _read_serialized_data(self, n_items, kinds):
+        if not kinds:
+            return await self.read_data(n_items)
+        if kinds[-1] == SerializationKind.REPLICATED:
+            return await self._read_replicated_data(n_items, kinds[:-1])
+        if kinds[-1] == SerializationKind.SPARSE:
+            return await self._read_sparse_data(n_items)
+        raise DataError(f"Unsupported Native serialization kind: {kinds[-1]}")
+
+    async def _read_replicated_data(self, n_items, nested_kinds):
+        row_count = await _read_serialization_varuint(self.reader, "Replicated row count")
+        if row_count != n_items:
+            raise DataError(f"Native Replicated row count {row_count} does not match {n_items}")
+
+        width = await read_serialization_byte(self.reader, "Replicated index width")
+        if width not in _INDEX_FORMATS:
+            raise DataError(f"Invalid Native Replicated index width: {width}")
+        raw_indexes = await _read_serialization_bytes(
+            self.reader, n_items * width, "Replicated indexes"
+        )
+        # The writer can send a slice of the indexes but always sends all nested values.
+        nested_count = await _read_serialization_varuint(self.reader, "Replicated nested row count")
+        indexes = [index for (index,) in iter_unpack(_INDEX_FORMATS[width], raw_indexes)]
+        if max(indexes) >= nested_count:
+            raise DataError("Native Replicated index out of bounds")
+
+        values = await self._read_serialized_data(nested_count, nested_kinds)
+        if len(values) != nested_count:
+            raise DataError("Native Replicated payload does not match the nested row count")
+        return [values[index] for index in indexes]
+
+    async def _read_sparse_data(self, n_items):
+        indexes = []
+        offset = 0
+        while True:
+            gap = await _read_serialization_varuint(self.reader, "Sparse offset")
+            offset += gap & ~_SPARSE_END_OF_GRANULE
+            if gap & _SPARSE_END_OF_GRANULE:
+                if offset != n_items:
+                    raise DataError(f"Native Sparse row count {offset} does not match {n_items}")
+                break
+            if offset >= n_items:
+                raise DataError(f"Native Sparse offset {offset} exceeds the row count {n_items}")
+            indexes.append(offset)
+            offset += 1
 
         if self.nullable:
-            nulls_map = await self._read_nulls_map(n_items)
+            # Every present value is non-null; the offsets encode the null map.
+            default = None
+            items = await self._read_data(len(indexes)) if indexes else ()
         else:
-            nulls_map = None
+            default = self.null_value
+            if self.after_read_items:
+                default = self.after_read_items([default])[0]
+            items = await self.read_data(len(indexes)) if indexes else ()
 
-        items = await self._read_data(n_items, nulls_map=nulls_map)
-        return self.serialization.apply_sparse(items)
+        if len(items) != len(indexes):
+            raise DataError("Native Sparse payload does not match the number of present values")
+        result = [default] * n_items
+        for index, value in zip(indexes, items):
+            result[index] = value
+        return result
+
+    async def read_data(self, n_items):
+        nulls_map = await self._read_nulls_map(n_items) if self.nullable else None
+        return await self._read_data(n_items, nulls_map=nulls_map)
 
     async def _read_data(self, n_items, nulls_map=None):
         items = await self.read_items(
@@ -190,10 +267,7 @@ class Column:
         raise NotImplementedError
 
     async def read_state_prefix(self):
-        if self.has_custom_serialization:
-            use_custom_serialization = await self.reader.read_varint()
-            if use_custom_serialization:
-                self.serialization = SparseSerialization(self)
+        pass
 
     async def write_state_prefix(self):
         pass

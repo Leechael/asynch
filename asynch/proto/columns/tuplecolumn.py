@@ -38,20 +38,14 @@ class TupleColumn(Column):
             items,
         )
 
-    async def read_data(
-        self,
-        n_items,
-    ):
-        rv = [
-            await x.read_data(
-                n_items,
-            )
-            for x in self.nested_columns
-        ]
-        rv = list(zip(*rv))
+    async def _read_data(self, n_items, nulls_map=None):
+        fields = [await x.read_serialized_data(n_items) for x in self.nested_columns]
+        rows = list(zip(*fields))
         if self.names[0] and self.namedtuple_as_json:
-            return [dict(zip(self.names, x)) for x in rv]
-        return rv
+            rows = [dict(zip(self.names, row)) for row in rows]
+        if nulls_map is not None:
+            rows = [None if is_null else row for is_null, row in zip(nulls_map, rows)]
+        return rows
 
     async def read_items(
         self,
@@ -60,6 +54,13 @@ class TupleColumn(Column):
         return await self.read_data(
             n_items,
         )
+
+    async def read_serialization_kinds(self):
+        await super().read_serialization_kinds()
+        # DataTypeNullable uses ordinary SerializationInfo, not SerializationInfoTuple.
+        if not self.nullable:
+            for column in self.nested_columns:
+                await column.read_serialization_kinds()
 
     async def read_state_prefix(self):
         await super().read_state_prefix()

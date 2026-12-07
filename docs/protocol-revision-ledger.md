@@ -2,8 +2,8 @@
 
 This ledger tracks native protocol revisions after the previous `asynch`
 baseline (`54468`) through the advertised client revision (`54483`).
-An advertised revision does not imply that every payload at that revision is
-supported; the two confirmed gaps below are reachable on a direct TCP connection.
+The two serialization revisions are reachable on a direct TCP connection.
+The reader follows the per-column kinds that the server actually sends.
 
 Primary sources:
 
@@ -30,8 +30,8 @@ Primary sources:
 | 54479 | `DBMS_MIN_REVISION_WITH_VERSIONED_CLUSTER_FUNCTION_PROTOCOL` | Server hello appends cluster function protocol version. | server to client | Implemented | Boundary tests for hello read alignment below and at the gate |
 | 54480 | `DBMS_MIN_REVISION_WITH_OUT_OF_ORDER_BUCKETS_IN_AGGREGATION` | `BlockInfo` field `3` serializes a vector of signed bucket ids. | both | Implemented | Boundary tests for block info read/write below and at the gate |
 | 54481 | `DBMS_MIN_REVISION_WITH_COMPRESSED_LOGS_PROFILE_EVENTS_COLUMNS` | Log/profile-events/table-columns blocks may be read through the compressed block stream. No payload shape change for ordinary data blocks. | server to client | Implemented | Unit coverage for packet routing when compression is disabled; integration smoke with logs/profile events |
-| 54482 | `DBMS_MIN_REVISION_WITH_REPLICATED_SERIALIZATION` | `NativeWriter` preserves replicated columns instead of expanding them. The replicated kind stack and index/payload framing are visible in terminal result blocks. | server to client | Confirmed gap: nonzero kind is misread as Sparse | Direct TCP coverage below and at `54482`; unit coverage for index widths, nested decoding, and alignment |
-| 54483 | `DBMS_MIN_REVISION_WITH_NULLABLE_SPARSE_SERIALIZATION` | `NativeWriter` preserves Sparse for `Nullable(T)` instead of expanding it. Sparse gaps represent `NULL` and the compact payload has no null-map bytes. | server to client | Confirmed gap: Sparse reader still consumes a null map and does not fill gaps with `None` | Direct TCP coverage below and at `54483`; unit coverage for null gaps, zero values, all-null data, and alignment |
+| 54482 | `DBMS_MIN_REVISION_WITH_REPLICATED_SERIALIZATION` | `NativeWriter` preserves replicated columns instead of expanding them. The replicated kind stack and index/payload framing are visible in terminal result blocks. | server to client | Implemented: Replicated decoding, including Replicated over Sparse | Direct TCP coverage below and at `54482`; wire fixtures for index widths, nested state, and malformed payloads |
+| 54483 | `DBMS_MIN_REVISION_WITH_NULLABLE_SPARSE_SERIALIZATION` | `NativeWriter` preserves Sparse for top-level `Nullable(T)` instead of expanding it. Sparse gaps represent `NULL` and the compact payload has no null-map bytes. | server to client | Implemented: Nullable Sparse decoding, including tuple children sent below the gate | Direct TCP coverage below and at `54483`; wire fixtures for null gaps, zero values, all-null data, and alignment |
 
 ## Direct TCP evidence for 54482 and 54483
 
@@ -57,20 +57,23 @@ At `54481`, `wide` is sent dense and `asynch` reads the six rows correctly. At
 01 01 02`: custom flag `1`, kind-stack tag `4` (Replicated), row count `6`
 (VarUInt), index width `1` (UInt8), six zero-based indexes (`0,0,0,1,1,1`), and
 nested row count `2` (VarUInt). The two length-prefixed strings follow, then the
-`tail` column with values `3,5,7,3,5,7`. The current reader treats tag `4` as
-Sparse, loses alignment, and timed out in the probe.
+`tail` column with values `3,5,7,3,5,7`. Before the fix, the reader treated tag
+`4` as Sparse, lost alignment, and timed out in the probe.
 
 [`SerializationReplicated`](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/DataTypes/Serializations/SerializationReplicated.cpp)
 defines index widths of 1, 2, 4, or 8 bytes (little-endian), and delegates state
 prefix/suffix to the nested serialization. The nested state prefix precedes
-this index framing, not the nested row payload. The separate fix should decode
-nested values with the existing type readers and expand them by index; validate
-row count, index width, and index bounds. Consult
-[`SerializationInfo`](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/DataTypes/Serializations/SerializationInfo.cpp)
-for kind-stack tag `5` (explicit stack; element enum values differ from tags),
-and [`SerializationInfoTuple`](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/DataTypes/Serializations/SerializationInfoTuple.cpp)
-for per-element metadata. Do not silently treat unsupported kinds as Sparse;
-Detached framing remains outside this terminal-client scope (see `54478`).
+this index framing, not the nested row payload. The reader validates row count,
+index width, and index bounds, then expands values decoded by the existing type
+reader. The writer can serialize a slice of indexes with the full nested column;
+unused nested values are valid and the nested count need not be at most the outer
+row count. [`SerializationInfo`](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/DataTypes/Serializations/SerializationInfo.cpp)
+defines tag `5` for explicit stacks (element enum values differ from tags).
+On 26.8.57.3, applying the same `arrayJoin` to a stored sparse `Nullable(String)`
+returned kind `04` with dense nested Nullable at `54482`, and
+`05 03 00 01 03` (Replicated over Sparse) at `54483`. Both layouts are covered.
+Unsupported kinds report `DataError`; Detached remains outside terminal-client
+scope (see `54478`).
 
 ### Nullable Sparse (54483)
 
@@ -91,12 +94,22 @@ correctly. At `54483` the payload is `01 01 01 01 81 80 80 80 80 80 80 80 40
 00 07`: custom flag `1`, kind-stack tag `1` (Sparse), two default runs of length
 `1`, an end-of-granule run of length `1` (VarUInt with bit 62 set), then the
 compact `UInt8` values `0,7`. The next byte starts the `tail` column name; there
-are no null-map bytes. `asynch` currently consumes the values as a null map,
-then misreads bytes from `tail` and raised `UnknownTypeError` in the probe.
-Independently, its existing Sparse expansion uses the underlying type default
-rather than `None` for omitted Nullable rows.
+are no null-map bytes. Before the fix, `asynch` consumed the values as a null
+map, misread bytes from `tail`, and raised `UnknownTypeError` in the probe. Its
+Sparse expansion also filled omitted Nullable rows with the underlying type
+default rather than `None`.
 [`SerializationSparse`](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/DataTypes/Serializations/SerializationSparse.cpp)
-selects a default null map for its compact, non-null values; the gaps alone
-encode `NULL`. The separate fix must preserve dense Nullable and ordinary
-non-nullable Sparse behavior. Client writes already use default serialization;
-neither gate requires a new client write format.
+uses an implicit null map for compact values; the gaps alone encode `NULL`.
+Dense Nullable still reads its explicit map and ordinary Sparse still fills
+with the type default.
+
+The downgrade at `54483` tests the **top-level** column type. With the same
+storage settings, `Tuple(Nullable(UInt8), UInt8)` sent custom metadata
+`01 00 01 00` (flag, Default tuple, Sparse first child, Default second child)
+at both `54482` and `54483` on 26.8.57.3. The reader parses
+[`SerializationInfoTuple`](https://github.com/ClickHouse/ClickHouse/blob/v26.8.57.3-lts/src/DataTypes/Serializations/SerializationInfoTuple.cpp)
+metadata before reading any state prefix and follows the child kind even below
+`54483`. Array, Map, Dynamic, and Nullable use ordinary `SerializationInfo`;
+their nested payloads have type-specific state but no Tuple-style child-kind
+metadata. Client writes already use default serialization; neither gate
+requires a new client write format.

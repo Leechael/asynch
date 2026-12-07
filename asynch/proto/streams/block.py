@@ -1,6 +1,8 @@
+from asynch.errors import DataError
 from asynch.proto import constants
 from asynch.proto.block import BaseBlock, BlockInfo, ColumnOrientedBlock
 from asynch.proto.columns import read_column, write_column
+from asynch.proto.columns.base import read_serialization_byte
 from asynch.proto.context import Context
 from asynch.proto.streams.buffered import BufferedReader, BufferedWriter
 
@@ -83,9 +85,12 @@ class BlockReader:
 
             has_custom_serialization = False
             if revision >= constants.DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION:
-                has_custom_serialization = bool(await self.reader.read_uint8())
+                flag = await read_serialization_byte(self.reader, "custom serialization flag")
+                if flag not in (0, 1):
+                    raise DataError(f"Invalid Native custom serialization flag: {flag}")
+                has_custom_serialization = bool(flag)
 
-            if n_rows:
+            if n_rows or has_custom_serialization:
                 column = await read_column(
                     self.reader,
                     self.writer,
@@ -94,7 +99,8 @@ class BlockReader:
                     n_rows,
                     has_custom_serialization=has_custom_serialization,
                 )
-                data.append(column)
+                if n_rows:
+                    data.append(column)
 
         block = ColumnOrientedBlock(
             columns_with_types=list(zip(names, types)),
