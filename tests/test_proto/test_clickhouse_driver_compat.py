@@ -117,11 +117,12 @@ def _skip_block_info(buffer: bytes, position: int) -> int:
             raise AssertionError(f"Unexpected block info field {field_num}")
 
 
-async def _client_info_bytes(revision: int) -> bytes:
+async def _client_info_bytes(revision: int, *, jwt: str = "") -> bytes:
     conn = ProtoConnection()
     writer = BufferedWriter()
     client_info = ClientInfo(conn.client_name, writer, conn.context)
     client_info.query_kind = QueryKind.INITIAL_QUERY
+    client_info.jwt = jwt
 
     await client_info.write(revision)
 
@@ -247,8 +248,10 @@ def test_upstream_protocol_revision_matches_clickhouse_driver_0_2_10():
     assert constants.DBMS_MIN_REVISION_WITH_COMPRESSED_LOGS_PROFILE_EVENTS_COLUMNS == 54481
     assert constants.DBMS_MIN_REVISION_WITH_REPLICATED_SERIALIZATION == 54482
     assert constants.DBMS_MIN_REVISION_WITH_NULLABLE_SPARSE_SERIALIZATION == 54483
+    assert constants.DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION == 54492
     assert (
-        constants.CLIENT_REVISION == constants.DBMS_MIN_REVISION_WITH_NULLABLE_SPARSE_SERIALIZATION
+        constants.CLIENT_REVISION
+        == constants.DBMS_MIN_REVISION_WITH_CURRENT_AGGREGATION_VARIANT_SELECTION_METHOD
     )
 
 
@@ -409,6 +412,49 @@ async def test_upstream_client_info_writes_empty_jwt_marker_at_revision_54476():
     assert position == len(buffer)
 
 
+def test_protocol_revision_constants_54484_through_54497():
+    assert constants.DBMS_MIN_PROTOCOL_VERSION_WITH_PROGRESS_IN_ASYNC_INSERT == 54484
+    assert constants.DBMS_MIN_REVISION_WITH_CLIENT_AGENT_IN_CLIENT_INFO == 54485
+    assert constants.DBMS_MIN_PROTOCOL_VERSION_WITH_INTERNAL_QUERY_FLAG == 54486
+    assert constants.DBMS_MIN_REVISION_WITH_INTERSERVER_SECRET_TABLES_STATUS == 54487
+    assert constants.DBMS_MIN_PROTOCOL_VERSION_WITH_INTERSERVER_CURRENT_ROLES == 54488
+    assert constants.DBMS_MIN_REVISION_WITH_LTS_AGGREGATION_VARIANT_SELECTION_METHOD == 54489
+    assert constants.DBMS_MIN_REVISION_WITH_HTTP_HANDLER_IN_CLIENT_INFO == 54490
+    assert constants.DBMS_MIN_REVISION_WITH_QUANTILE_DETERMINISTIC_SKIP_DEGREE == 54491
+    assert constants.DBMS_MIN_REVISION_WITH_UNIQ_STATE_VERSION_1 == 54493
+    assert constants.DBMS_MIN_REVISION_WITH_MERGE_COMBINATOR_STATE_VERSION == 54494
+    assert constants.DBMS_MIN_REVISION_WITH_INSERT_RETURNING == 54495
+    assert constants.DBMS_MIN_PROTOCOL_VERSION_WITH_PROFILE_EVENTS_IN_SECONDARY_INSERT == 54496
+    assert constants.DBMS_MIN_REVISION_WITH_CURRENT_AGGREGATION_VARIANT_SELECTION_METHOD == 54497
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("revision", "expected_suffix"),
+    [
+        (54484, b""),
+        (54485, b"\x00"),  # Empty client_agent string.
+        (54486, b"\x00\x00"),  # is_internal = false.
+        (54487, b"\x00\x00"),
+        (54488, b"\x00\x00\x00"),  # No current_roles, even for an INITIAL TCP query.
+        (54489, b"\x00\x00\x00"),
+        (54490, b"\x00\x00\x00"),  # HTTP metadata is absent on TCP.
+        (54491, b"\x00\x00\x00"),
+    ],
+)
+async def test_tcp_client_info_trailing_fields(revision, expected_suffix):
+    buffer = await _client_info_bytes(revision, jwt="jwt-payload")
+
+    position = _skip_client_info_to_script_numbers(buffer)
+    _, position = _read_varint(buffer, position)  # script_query_number
+    _, position = _read_varint(buffer, position)  # script_line_number
+    assert buffer[position] == 1  # JWT presence marker.
+    jwt, position = _read_str(buffer, position + 1)
+
+    assert jwt == "jwt-payload"
+    assert buffer[position:] == expected_suffix
+
+
 @pytest.mark.asyncio
 async def test_upstream_receive_hello_tracks_used_revision():
     stream = asyncio.StreamReader()
@@ -421,7 +467,7 @@ async def test_upstream_receive_hello_tracks_used_revision():
     await conn.receive_hello()
 
     assert conn.server_info.revision == 54483
-    assert conn.server_info.used_revision == constants.CLIENT_REVISION
+    assert conn.server_info.used_revision == 54483
     assert conn.reader.position == conn.reader.current_buffer_size
 
 

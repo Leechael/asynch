@@ -1,5 +1,9 @@
+from struct import error as struct_error
+
 from ...errors import (
     ColumnTypeMismatchException,
+    DataError,
+    OperationalError,
     StructPackException,
     TypeMismatchError,
     UnknownTypeError,
@@ -207,8 +211,13 @@ def normalize_spec_alias(spec):
 
 
 def get_column_by_spec(spec, column_options):
-    def create_column_with_options(x):
-        return get_column_by_spec(x, column_options)
+    def create_column_with_options(x, *, force_legacy_strings=False):
+        options = (
+            {**column_options, "string_with_size_stream": False}
+            if force_legacy_strings
+            else column_options
+        )
+        return get_column_by_spec(x, options)
 
     spec = normalize_spec_alias(spec)
 
@@ -280,18 +289,28 @@ async def read_column(
     column_spec,
     n_items,
     has_custom_serialization=False,
+    *,
+    string_with_size_stream=False,
 ):
     column_options = {
         "context": context,
         "reader": reader,
         "writer": writer,
-        "has_custom_serialization": has_custom_serialization,
+        "string_with_size_stream": string_with_size_stream,
     }
     column = get_column_by_spec(column_spec, column_options)
-    await column.read_state_prefix()
-    return await column.read_data(
-        n_items,
-    )
+    if has_custom_serialization:
+        await column.read_serialization_kinds()
+    if not n_items:
+        return ()
+
+    try:
+        await column.read_state_prefix()
+    except (OperationalError, struct_error) as exc:
+        if not has_custom_serialization:
+            raise
+        raise DataError(f"Invalid Native serialization state prefix: {exc}") from exc
+    return await column.read_serialized_data(n_items)
 
 
 async def write_column(
@@ -302,12 +321,15 @@ async def write_column(
     column_spec,
     items,
     types_check=False,
+    *,
+    string_with_size_stream=False,
 ):
     column_options = {
         "context": context,
         "types_check": types_check,
         "reader": reader,
         "writer": writer,
+        "string_with_size_stream": string_with_size_stream,
     }
     column = get_column_by_spec(column_spec, column_options)
 

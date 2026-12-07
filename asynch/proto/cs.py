@@ -188,3 +188,10 @@ class ClientInfo:
                 await self.writer.write_str(self.jwt)
             else:
                 await self.writer.write_uint8(0)
+
+        if revision >= constants.DBMS_MIN_REVISION_WITH_CLIENT_AGENT_IN_CLIENT_INFO:
+            await writer.write_str("")  # client_agent
+        if revision >= constants.DBMS_MIN_PROTOCOL_VERSION_WITH_INTERNAL_QUERY_FLAG:
+            await writer.write_uint8(0)  # is_internal
+        if revision >= constants.DBMS_MIN_PROTOCOL_VERSION_WITH_INTERSERVER_CURRENT_ROLES:
+            await writer.write_uint8(0)  # current_roles is absent, even for an initial TCP query

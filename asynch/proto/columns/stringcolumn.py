@@ -1,6 +1,17 @@
+from array import array
+from struct import Struct
+from struct import error as struct_error
+
+from asynch.errors import DataError
 from asynch.proto.columns.base import Column
 from asynch.proto.streams.buffered import BufferedReader, BufferedWriter
 from asynch.proto.utils import compat
+
+_STRING_OFFSET = Struct("<Q")
+_OFFSETS_PER_BATCH = 4096
+# Match the Native block row limit and ClickHouse's total size-stream payload guard.
+_MAX_STRING_OFFSETS = 1_000_000_000
+_MAX_STRING_PAYLOAD = 1 << 48
 
 
 class String(Column):
@@ -9,7 +20,8 @@ class String(Column):
     null_value = ""
     read_as_bytes = False
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, string_with_size_stream=False, **kwargs):
+        self.string_with_size_stream = string_with_size_stream
         context = kwargs.get("context")
         self.encoding = "utf-8"
         if context is not None:
@@ -27,20 +39,91 @@ class String(Column):
             if isinstance(item, str):
                 item = item.encode(self.encoding)
             prepared.append(item)
-        await self.writer.write_strings(prepared)
+        if self.string_with_size_stream:
+            await self._write_size_stream(prepared)
+        else:
+            await self.writer.write_strings(prepared)
+
+    async def _write_size_stream(self, prepared):
+        if len(prepared) > _MAX_STRING_OFFSETS:
+            raise DataError("Native String offset count exceeds the limit")
+        if sum(map(len, prepared)) > _MAX_STRING_PAYLOAD:
+            raise DataError("Native String payload exceeds the limit")
+
+        offset = 0
+        offsets = bytearray()
+        batch_size = _OFFSETS_PER_BATCH * _STRING_OFFSET.size
+        for packet in prepared:
+            offset += len(packet)
+            offsets.extend(_STRING_OFFSET.pack(offset))
+            if len(offsets) == batch_size:
+                await self.writer.write_bytes(offsets)
+                offsets.clear()
+        if offsets:
+            await self.writer.write_bytes(offsets)
+
+        chunk_size = self.writer.max_buffer_size
+        for packet in prepared:
+            if len(packet) <= chunk_size or chunk_size <= 0:
+                await self.writer.write_bytes(packet)
+            else:
+                view = memoryview(packet)
+                for start in range(0, len(packet), chunk_size):
+                    await self.writer.write_bytes(view[start : start + chunk_size])
+
+    def _decode(self, packet):
+        if not self.read_as_bytes:
+            try:
+                return packet.decode(self.encoding)
+            except UnicodeDecodeError:
+                pass
+        return bytes(packet)
 
     async def read_items(self, n_items):
-        ret = []
-        for _ in range(n_items):
-            packet = await self.reader.read_str(as_bytes=True)
-            if self.read_as_bytes:
-                ret.append(packet)
-                continue
-            try:
-                ret.append(packet.decode(self.encoding))
-            except UnicodeDecodeError:
-                ret.append(packet)
-        return tuple(ret)
+        if self.string_with_size_stream:
+            return await self._read_size_stream(n_items)
+        return tuple(
+            [self._decode(await self.reader.read_str(as_bytes=True)) for _ in range(n_items)]
+        )
+
+    async def _read_size_stream_bytes(self, size, field):
+        try:
+            packet = await self.reader.read_bytes(size)
+        except (EOFError, struct_error) as exc:
+            raise DataError(f"Truncated Native String {field}") from exc
+        if len(packet) != size:
+            raise DataError(f"Truncated Native String {field}")
+        return packet
+
+    async def _read_size_stream(self, n_items):
+        if not 0 <= n_items <= _MAX_STRING_OFFSETS:
+            raise DataError("Native String offset count exceeds the limit")
+
+        # Read and validate all offsets before consuming payload bytes. Keep the lengths
+        # packed and grow only as complete offset batches arrive from the peer.
+        lengths = array("Q")
+        previous = 0
+        for start in range(0, n_items, _OFFSETS_PER_BATCH):
+            count = min(n_items - start, _OFFSETS_PER_BATCH)
+            raw = await self._read_size_stream_bytes(count * _STRING_OFFSET.size, "offsets")
+            for (offset,) in _STRING_OFFSET.iter_unpack(raw):
+                if offset < previous:
+                    raise DataError("Native String offsets decreased")
+                if offset > _MAX_STRING_PAYLOAD:
+                    raise DataError("Native String payload exceeds the limit")
+                lengths.append(offset - previous)
+                previous = offset
+
+        # Read one value at a time so a large column does not need a second full payload buffer.
+        empty = b"" if self.read_as_bytes else ""
+        return tuple(
+            [
+                self._decode(await self._read_size_stream_bytes(length, "payload"))
+                if length
+                else empty
+                for length in lengths
+            ]
+        )
 
 
 class ByteString(String):

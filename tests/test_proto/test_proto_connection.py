@@ -10,7 +10,14 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from asynch.errors import ErrorCode, NetworkError, ServerException, SocketTimeoutError
+from asynch.errors import (
+    ErrorCode,
+    NetworkError,
+    ProgrammingError,
+    ServerException,
+    SocketTimeoutError,
+    UnexpectedPacketFromServerError,
+)
 from asynch.proto import constants
 from asynch.proto.block import RowOrientedBlock
 from asynch.proto.connection import (
@@ -18,6 +25,7 @@ from asynch.proto.connection import (
     SUBSTITUTE_PARAMS_STYLE_ENV,
     TYPED_DATETIME_ENV,
     Packet,
+    _insert_returning_query,
     has_data_section,
 )
 from asynch.proto.connection import (
@@ -704,6 +712,438 @@ async def test_process_insert_query_without_sample_block_does_not_send_data():
     assert result is None
     proto_conn.send_data.assert_not_awaited()
     proto_conn.receive_packet.assert_not_awaited()
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+async def test_insert_returning_wire_order():
+    conn = _query_cancel_connection()
+    conn.server_info = ServerInfo("ClickHouse", 26, 11, 12, 54497, "UTC", "", 54497)
+    conn.reader.read_str = AsyncMock(return_value="Asia/Tokyo")
+    upload_started, result_read, terminator_sent = (asyncio.Event() for _ in range(3))
+    sample = RowOrientedBlock([("input", "UInt8")])
+    output = [("result", "UInt16")]
+    packets = iter(
+        [
+            ServerPacket.DATA,
+            ServerPacket.TIMEZONE_UPDATE,
+            ServerPacket.DATA,
+            ServerPacket.DATA,
+            ServerPacket.TOTALS,
+            ServerPacket.DATA,
+            ServerPacket.END_OF_STREAM,
+        ]
+    )
+    blocks = iter(
+        [
+            sample,
+            RowOrientedBlock(output),
+            RowOrientedBlock(output, [(4,)]),
+            RowOrientedBlock(output, [(99,)]),
+            RowOrientedBlock(),
+        ]
+    )
+
+    async def read_packet_type():
+        packet_type = next(packets)
+        if conn.receive_data.await_count == 2:
+            await upload_started.wait()
+        if packet_type == ServerPacket.END_OF_STREAM:
+            await terminator_sent.wait()
+        return packet_type
+
+    async def read_data(**kwargs):
+        block = next(blocks)
+        if block.num_rows and block.get_rows() == [(4,)]:
+            result_read.set()
+        return block
+
+    async def send_block(block):
+        if block.num_rows:
+            assert conn.server_info.session_timezone == "Asia/Tokyo"
+            assert block.columns_with_types == sample.columns_with_types
+            assert await conn.cancel() is False
+            upload_started.set()
+            await result_read.wait()
+        else:
+            terminator_sent.set()
+
+    conn.reader.read_varint = read_packet_type
+    conn.receive_data = AsyncMock(side_effect=read_data)
+    conn.send_block = AsyncMock(side_effect=send_block)
+    result = await asyncio.wait_for(
+        conn.execute(
+            "/* returning VALUES */ INSERT INTO `values` (input) "
+            "RETURNING (SELECT input + 1 AS result) VALUES (%(input)s)",
+            [(3,)],
+            with_column_types=True,
+        ),
+        timeout=2,
+    )
+    assert result == ([(4,)], output)
+    assert conn.send_block.await_count == 2
+    assert conn.send_query.await_args.args[0].endswith("VALUES")
+    assert not conn.is_query_executing
+    assert await conn.cancel() is False
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eos_during_drain", [False, True])
+async def test_insert_returning_cancel_registration_at_end_of_upload(eos_during_drain):
+    conn = _query_cancel_connection()
+    conn.server_info = ServerInfo("ClickHouse", 26, 11, 12, 54497, "UTC", "", 54497)
+    conn.reader.read_str = AsyncMock(return_value="")
+    final_send, release_flush, send_eos, read_eos, cancel_armed = (
+        asyncio.Event() for _ in range(5)
+    )
+    owner = object()
+    arm_cancel = conn._allow_query_cancel
+
+    def allow_cancel(query_owner):
+        arm_cancel(query_owner)
+        cancel_armed.set()
+
+    conn._allow_query_cancel = Mock(side_effect=allow_cancel)
+    columns = [("x", "UInt8")]
+    conn.receive_data = AsyncMock(
+        side_effect=[RowOrientedBlock(columns), RowOrientedBlock(columns)]
+    )
+    packets = iter(
+        [
+            ServerPacket.DATA,
+            ServerPacket.TIMEZONE_UPDATE,
+            ServerPacket.DATA,
+            ServerPacket.END_OF_STREAM,
+        ]
+    )
+
+    async def read_type():
+        packet_type = next(packets)
+        if packet_type == ServerPacket.END_OF_STREAM:
+            await send_eos.wait()
+        return packet_type
+
+    receive = conn._receive_packet
+
+    async def read(**kwargs):
+        packet = await receive(**kwargs)
+        if packet.type == ServerPacket.END_OF_STREAM:
+            read_eos.set()
+        return packet
+
+    async def send(block):
+        if not block.num_rows:
+            final_send.set()
+            await release_flush.wait()
+
+    conn.reader.read_varint = read_type
+    conn._receive_packet = read
+    conn.send_block = AsyncMock(side_effect=send)
+    task = asyncio.create_task(
+        conn.execute(
+            "INSERT INTO t RETURNING (SELECT x) VALUES",
+            [(1,)],
+            with_column_types=True,
+            _query_owner=owner,
+        )
+    )
+    try:
+        await asyncio.wait_for(final_send.wait(), timeout=2)
+        assert await conn.cancel(query_owner=owner) is False
+        if eos_during_drain:
+            send_eos.set()
+            await asyncio.wait_for(read_eos.wait(), timeout=2)
+            assert conn.is_query_executing
+            assert not task.done()
+            assert await conn.cancel(query_owner=owner) is False
+            release_flush.set()
+        else:
+            release_flush.set()
+            await asyncio.wait_for(cancel_armed.wait(), timeout=2)
+            assert await conn.cancel(query_owner=object()) is False
+            assert await conn.cancel(query_owner=owner) is True
+            assert await conn.cancel(query_owner=owner) is False
+            send_eos.set()
+        assert await asyncio.wait_for(task, timeout=2) == ([], columns)
+        assert conn.connected
+        assert not conn.is_query_executing
+        assert await conn.cancel(query_owner=owner) is False
+        assert conn._allow_query_cancel.call_count == (0 if eos_during_drain else 1)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_after_upload", [False, True])
+async def test_insert_returning_read_deadline_starts_after_flush(monkeypatch, timeout_after_upload):
+    conn = _query_cancel_connection()
+    conn.server_info = ServerInfo("ClickHouse", 26, 11, 12, 54497, "UTC", "", 54497)
+    conn.reader.read_str = AsyncMock(return_value="")
+    columns = [("x", "UInt8")]
+    packet_started, release_packet, release_upload, upload_flushed, deadline_started = (
+        asyncio.Event() for _ in range(5)
+    )
+    packets = iter(
+        [
+            ServerPacket.DATA,
+            ServerPacket.TIMEZONE_UPDATE,
+            ServerPacket.DATA,
+            ServerPacket.END_OF_STREAM,
+        ]
+    )
+    num_blocks = chunks_written = 0
+    upload_progress = asyncio.Event()
+
+    async def read_type():
+        return next(packets)
+
+    async def read_data(**kwargs):
+        nonlocal num_blocks
+        num_blocks += 1
+        if num_blocks > 1:
+            # The output packet ID is already read. Its body stays pending across the transition.
+            packet_started.set()
+            await release_packet.wait()
+        return RowOrientedBlock(columns)
+
+    async def send(block):
+        nonlocal chunks_written
+        if block.num_rows:
+            if chunks_written == 1:
+                upload_progress.set()
+                await release_upload.wait()
+            chunks_written += 1
+        else:
+            upload_flushed.set()
+
+    wait_for = asyncio.wait_for
+    receive_calls = 0
+
+    async def track_deadline(awaitable, timeout):
+        nonlocal receive_calls
+        receive_calls += 1
+        if receive_calls > 2:
+            assert upload_flushed.is_set()
+            deadline_started.set()
+            if timeout_after_upload:
+                return await wait_for(awaitable, timeout=0)
+        return await wait_for(awaitable, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", track_deadline)
+    conn.reader.read_varint = read_type
+    conn.receive_data = read_data
+    conn.send_block = AsyncMock(side_effect=send)
+    task = asyncio.create_task(
+        conn.execute(
+            "INSERT INTO t RETURNING (SELECT x) VALUES",
+            [(1,), (2,)],
+            with_column_types=True,
+            settings={"insert_block_size": 1},
+        )
+    )
+    try:
+        await wait_for(packet_started.wait(), timeout=2)
+        await wait_for(upload_progress.wait(), timeout=2)
+        assert chunks_written == 1
+        assert receive_calls == 2  # Only the sample and TimezoneUpdate reads are timed so far.
+        assert not task.done()
+        release_upload.set()
+        await wait_for(deadline_started.wait(), timeout=2)
+        if timeout_after_upload:
+            with pytest.raises(SocketTimeoutError):
+                await wait_for(task, timeout=2)
+            assert not conn.connected
+        else:
+            release_packet.set()
+            assert await wait_for(task, timeout=2) == ([], columns)
+            assert conn.connected
+        assert not conn.is_query_executing
+        assert num_blocks == 2
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["exception", "eos", "cancel"])
+async def test_insert_returning_stops_writer_before_releasing_query(failure):
+    conn = _query_cancel_connection()
+    conn.server_info = ServerInfo("ClickHouse", 26, 11, 12, 54497, "UTC", "", 54497)
+    conn.reader.read_str = AsyncMock(return_value="")
+    writer_started, writer_stopping, release_writer = (asyncio.Event() for _ in range(3))
+    fault = ServerException("insert failed", 36)
+    if failure == "exception":
+        terminal = ServerPacket.EXCEPTION
+    else:
+        terminal = ServerPacket.END_OF_STREAM
+    packets = iter([ServerPacket.DATA, ServerPacket.TIMEZONE_UPDATE, terminal])
+
+    async def read_type():
+        packet_type = next(packets)
+        if packet_type == terminal:
+            await writer_started.wait()
+            if failure == "cancel":
+                await asyncio.Future()
+        return packet_type
+
+    async def send_block(block):
+        try:
+            writer_started.set()
+            await asyncio.Future()
+        finally:
+            writer_stopping.set()
+            await release_writer.wait()
+
+    conn.reader.read_varint = read_type
+    conn.receive_data = AsyncMock(return_value=RowOrientedBlock([("x", "UInt8")]))
+    conn.receive_exception = AsyncMock(return_value=fault)
+    conn.send_block = AsyncMock(side_effect=send_block)
+    abort = conn.writer.writer.transport.abort
+    task = asyncio.create_task(conn.execute("INSERT INTO t RETURNING (SELECT x) VALUES", [(1,)]))
+    try:
+        await asyncio.wait_for(writer_started.wait(), timeout=2)
+        if failure == "cancel":
+            task.cancel()
+        await asyncio.wait_for(writer_stopping.wait(), timeout=2)
+        abort.assert_called_once()
+        assert conn.is_query_executing
+        assert await conn.cancel() is False
+        release_writer.set()
+        expected = {
+            "exception": ServerException,
+            "eos": UnexpectedPacketFromServerError,
+            "cancel": asyncio.CancelledError,
+        }[failure]
+        with pytest.raises(expected) as exc:
+            await asyncio.wait_for(task, timeout=2)
+        if failure == "exception":
+            assert exc.value is fault
+        assert not conn.is_query_executing
+        assert not conn.connected
+        assert conn.send_block.await_count == 1
+    finally:
+        release_writer.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.asyncio
+async def test_insert_returning_aborts_when_reader_misses_cancellation():
+    conn = _query_cancel_connection()
+    conn.server_info = ServerInfo("ClickHouse", 26, 11, 12, 54497, "UTC", "", 54497)
+    conn.reader.read_str = AsyncMock(return_value="")
+    closed, upload_done, reading = (asyncio.Event() for _ in range(3))
+    columns = [("x", "UInt8")]
+    packets = iter([ServerPacket.DATA, ServerPacket.TIMEZONE_UPDATE])
+    conn.reader.read_varint = AsyncMock(side_effect=packets)
+    conn.receive_data = AsyncMock(return_value=RowOrientedBlock(columns))
+    conn.send_block = AsyncMock()
+    conn._allow_query_cancel = Mock(side_effect=lambda owner: upload_done.set())
+    receive = conn._receive_packet
+    transport = conn.writer.writer.transport
+    transport.abort.side_effect = closed.set
+    response_reads = 0
+
+    async def read(**kwargs):
+        nonlocal response_reads
+        if "while_sending" not in kwargs:
+            return await receive(**kwargs)
+        response_reads += 1
+        if response_reads == 1:
+            await upload_done.wait()
+            reading.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # Python 3.9/3.10 wait_for can return a concurrently completed packet
+                # instead of propagating cancellation. The next read needs an aborted socket.
+                packet = Packet()
+                packet.type = ServerPacket.DATA
+                packet.block = RowOrientedBlock(columns)
+                return packet
+        await closed.wait()
+        raise NetworkError("transport closed")
+
+    conn._receive_packet = read
+    task = asyncio.create_task(conn.execute("INSERT INTO t RETURNING (SELECT x) VALUES", [(1,)]))
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=2)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert task in done
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        transport.abort.assert_called_once()
+        assert not conn.connected
+        assert not conn.is_query_executing
+    finally:
+        closed.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.no_clickhouse
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("INSERT INTO returning (x) VALUES", None),
+        ("INSERT INTO `returning` (x) VALUES", None),
+        ("INSERT INTO t (returning) VALUES", None),
+        ("INSERT INTO report$daily RETURNING (SELECT x) VALUES", True),
+        ("INSERT INTO t RETURNING (SELECT x) SELECT x FROM foo$input('x UInt8')", False),
+        ("INSERT INTO t SELECT 'RETURNING (SELECT x) VALUES'", None),
+        ("INSERT INTO t VALUES ($tag$RETURNING (SELECT x)$tag$)", None),
+        ("INSERT INTO t /* a /* nested */ RETURNING (SELECT x) */ VALUES", None),
+        ("INSERT INTO t // RETURNING (SELECT x)\nVALUES", None),
+        ("INSERT INTO t VALUES (1) /* RETURNING (SELECT 1) */", None),
+        ("WITH (SELECT 'RETURNING') AS val INSERT INTO t SELECT val", None),
+        ("WITH 1 AS insert INSERT INTO t RETURNING (SELECT x) VALUES", True),
+        (
+            "WITH src AS (SELECT x FROM input('x UInt64')) INSERT INTO t "
+            "RETURNING (SELECT x) SELECT x FROM src FORMAT Native",
+            True,
+        ),
+        ('INSERT INTO t ("values") RETURNING (SELECT (SELECT 1), $v$) VALUES($v$) VALUES', True),
+        ('INSERT INTO "x"."values" (x) RETURNING (SELECT x) VALUES', True),
+        ("INSERT INTO FUNCTION null('x UInt8') RETURNING (SELECT x) FORMAT Native", True),
+        ("/* a /* b */ c */ INSERT INTO t RETURNING (SELECT 'VALUES') VALUES -- end", True),
+        ("INSERT INTO t RETURNING (SELECT x) SELECT x FROM input('x UInt8') FORMAT Native", True),
+        (
+            "INSERT INTO t RETURNING (SELECT x) SELECT x FROM input('x UInt8') AS format FORMAT Native",
+            True,
+        ),
+        (
+            "INSERT INTO t RETURNING (SELECT x) SELECT x FROM input('x UInt8, format UInt8') "
+            "ORDER BY format DESC FORMAT /* separator */ Native",
+            True,
+        ),
+        ("INSERT INTO t RETURNING (SELECT x) FORMAT TSV\n5", False),
+        ("INSERT INTO t RETURNING (SELECT x) VALUES (1)", False),
+        ("INSERT INTO t RETURNING (SELECT x) SELECT * FROM values('x UInt8', (1))", False),
+        ("INSERT INTO t RETURNING (SELECT x) (SELECT 1)", False),
+    ],
+)
+def test_find_insert_returning_in_header_only(query, expected):
+    result = _insert_returning_query(query)
+    if expected is None:
+        assert result is None
+    else:
+        assert result == (expected, query)
+
+
+@pytest.mark.no_clickhouse
+def test_inline_text_is_not_a_native_insert_returning_input_source():
+    with pytest.raises(ProgrammingError, match="FORMAT Native"):
+        _insert_returning_query(
+            "INSERT INTO t RETURNING (SELECT x) SELECT x FROM input('x UInt8') FORMAT TSV\n5"
+        )
 
 
 @asynccontextmanager

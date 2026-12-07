@@ -30,10 +30,10 @@ continues that work with a practical compatibility goal:
 
 This branch contains substantial changes compared with the original project:
 
-- Native protocol support has been advanced through revision `54483`, including
-  newer handshake/addendum fields, query/client info fields, profile/progress
-  packets, server logs, compressed log/profile-event packets, parallel replica
-  protocol fields, and out-of-order aggregation bucket metadata.
+- The default native protocol revision is `54497`. This includes newer
+  handshake and query fields, profile/progress packets, compressed logs and
+  profile events, parallel replica fields, out-of-order aggregation buckets,
+  String size streams, and `INSERT … RETURNING` uploads.
 - Query parameter handling now covers both local substitution and ClickHouse
   server-side parameters when the server revision supports them.
 - Date and DateTime escaping has been tightened, including DateTime64
@@ -144,6 +144,33 @@ async with conn.cursor() as cursor:
     )
     assert cursor.rowcount == 2
 ```
+
+Insert rows and fetch a result when the negotiated revision is `54495` or newer:
+
+```python
+async with conn.cursor() as cursor:
+    await cursor.executemany(
+        "INSERT INTO test.events (id, name) RETURNING (SELECT id WHERE id > 1) VALUES",
+        [(1, "alpha"), (2, "beta")],
+    )
+    assert cursor.rowcount == 1  # Rows returned, not rows uploaded.
+    assert await cursor.fetchall() == [(2,)]
+```
+
+`execute()` also accepts the row batch. Separate Native data can follow a bare
+`VALUES` or `FORMAT Native`, including `SELECT … FROM input(...) FORMAT Native`.
+Pass `[]` for an empty upload; do not combine a row batch with inline data or
+an `INSERT SELECT` that does not read `input()`. With `input()`, end the query
+with `FORMAT Native` and pass the rows separately; inline text is not supported
+on this path. `INSERT RETURNING FROM INFILE` is not supported. For separate
+uploads, the cursor buffers the returned rows
+even when result streaming is enabled; this does not change streaming for the
+next query. Plain inserts still report the uploaded row count. Inline and
+server-side `INSERT SELECT … RETURNING` use the ordinary result path on
+servers that support the SQL.
+
+Native `AggregateFunction` state support remains limited to `count`, `sum`,
+and `avg`; versioned states such as `uniq` are not decoded.
 
 Set per-query ClickHouse settings:
 

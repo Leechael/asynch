@@ -13,7 +13,7 @@ class LegacyJsonColumn(Column):
 
     def __init__(self, column_by_spec_getter, **kwargs):
         self.column_by_spec_getter = column_by_spec_getter
-        self.string_column = String(**kwargs)
+        self.string_column = String(**{**kwargs, "string_with_size_stream": False})
         super().__init__(**kwargs)
 
     async def write_state_prefix(self):
@@ -37,7 +37,8 @@ class JsonColumn(Column):
 
     def __init__(self, column_by_spec_getter, **kwargs):
         self.column_by_spec_getter = column_by_spec_getter
-        self.string_column = String(**kwargs)
+        # JSON mode 1 writes each JSON document with writeStringBinary, not a String column.
+        self.string_column = String(**{**kwargs, "string_with_size_stream": False})
         self.mode = None
         server_info = getattr(kwargs["context"], "server_info", None)
         server_revision = getattr(
@@ -52,7 +53,9 @@ class JsonColumn(Column):
         )
         self.dynamic_paths = []
         self.dynamic_columns = []
-        self.shared_data_column = column_by_spec_getter("Map(String, String)")
+        self.shared_data_column = column_by_spec_getter(
+            "Map(String, String)", force_legacy_strings=True
+        )
         super().__init__(**kwargs)
 
     def prepare_state_prefix(self, items):
