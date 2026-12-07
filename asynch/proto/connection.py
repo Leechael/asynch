@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator
 from sys import platform
 from time import perf_counter, time
 from types import GeneratorType
-from typing import Any, Iterable, Mapping, Optional, Union
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optional, Union
 from urllib.parse import urlparse
 from uuid import UUID
 from weakref import ReferenceType, ref
@@ -18,6 +18,7 @@ from asynch.errors import (
     ErrorCode,
     NetworkError,
     PartiallyConsumedQueryError,
+    ProgrammingError,
     ServerException,
     SocketTimeoutError,
     UnexpectedPacketFromServerError,
@@ -171,10 +172,8 @@ def has_data_section(query: str) -> bool:
     return source is not None and source.group(1).upper() in {"VALUES", "FORMAT"}
 
 
-_INSERT_VALUES_PLACEHOLDER_RE = re.compile(
-    r"""
-    \A(?P<prefix>\s*INSERT\b.*\bVALUES)\s*
-    \(
+_VALUES_PLACEHOLDER_TAIL = r"""
+    \s*\(
         \s*
         (?:
             (?:%\([^)]+\)s|%s|:[A-Za-z_][A-Za-z0-9_]*|:\d+|\?)
@@ -183,9 +182,220 @@ _INSERT_VALUES_PLACEHOLDER_RE = re.compile(
         )
     \)
     \s*;?\s*\Z
-    """,
+    """
+_VALUES_PLACEHOLDER_RE = re.compile(_VALUES_PLACEHOLDER_TAIL, re.VERBOSE)
+_INSERT_VALUES_PLACEHOLDER_RE = re.compile(
+    r"\A(?P<prefix>\s*INSERT\b.*\bVALUES)" + _VALUES_PLACEHOLDER_TAIL,
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
 )
+
+
+_RETURNING_RE = re.compile(r"\bRETURNING\b", re.IGNORECASE)
+_SQL_TOKEN_RE = re.compile(
+    r"""
+    (?P<line> (?:--|//|\#(?=[ !]))[^\n]*)
+    | (?P<comment> /\*)
+    | '(?:\\.|''|[^'\\])*'
+    | "(?:\\.|""|[^"\\])*"
+    | `(?:\\.|``|[^`\\])*`
+    | (?P<heredoc> \$[A-Za-z0-9_]*\$).*?(?P=heredoc)
+    | [A-Za-z_][A-Za-z_0-9$]*
+    | \S
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+_SQL_COMMENT_RE = re.compile(r"/\*|\*/")
+_NATIVE_FORMAT_NAME_RE = re.compile(r'(?:Native|"Native"|`Native`)\s*\Z', re.IGNORECASE)
+_SQL_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+
+
+class _SQLToken(NamedTuple):
+    value: str
+    start: int
+    end: int
+
+
+def _sql_tokens(query: str, pos: int = 0) -> Iterator[_SQLToken]:
+    while token := _SQL_TOKEN_RE.search(query, pos):
+        pos = token.end()
+        if token.lastgroup == "comment":
+            depth = 1
+            for delim in _SQL_COMMENT_RE.finditer(query, pos):
+                depth += 1 if delim.group() == "/*" else -1
+                if depth == 0:
+                    pos = delim.end()
+                    break
+            else:
+                return
+        elif token.lastgroup != "line":
+            yield _SQLToken(token.group().upper(), token.start(), pos)
+
+
+def _insert_header_tokens(query: str) -> Iterator[_SQLToken]:
+    """Yield outer tokens, treating each bracketed expression as one token."""
+    brackets: list[str] = []
+    first = None
+    for token in _sql_tokens(query):
+        if token.value in _SQL_BRACKETS:
+            if not brackets:
+                first = token
+            brackets.append(_SQL_BRACKETS[token.value])
+        elif brackets:
+            if token.value == brackets[-1]:
+                brackets.pop()
+                if not brackets and first is not None:
+                    yield _SQLToken(first.value, first.start, token.end)
+        else:
+            yield token
+
+
+def _input_call_position(query: str, start: int, end: Optional[int] = None) -> Optional[int]:
+    previous = ""
+    for token in _sql_tokens(query, start):
+        if end is not None and token.start >= end:
+            break
+        if previous in {"INPUT", "`INPUT`", '"INPUT"'} and token.value == "(":
+            return token.start
+        previous = token.value
+    return None
+
+
+def _has_native_input_format(query: str, tokens: Iterator[_SQLToken], after: int) -> bool:
+    # FORMAT can also be a SELECT column or alias. Require the final two SQL
+    # tokens, and reject text payloads without lexing them as SQL.
+    name = _NATIVE_FORMAT_NAME_RE.search(query, max(0, len(query.rstrip()) - 8))
+    if name is None:
+        return False
+    previous = None
+    for token in tokens:
+        if token.start >= name.start():
+            return (
+                token.start == name.start()
+                and previous is not None
+                and previous.value == "FORMAT"
+                and previous.start > after
+            )
+        previous = token
+    return False
+
+
+def _insert_returning_query(query: str, *, batch: bool = False) -> Optional[tuple[bool, str]]:
+    """Identify a RETURNING clause in the INSERT header, not in its payload or SELECT."""
+    if not _RETURNING_RE.search(query):
+        return None
+    tokens = _insert_header_tokens(query)
+    token = next(tokens, None)
+    with_end = None
+    if token is not None and token.value == "WITH":
+        for following in tokens:
+            if token.value == "INSERT" and following.value == "INTO":
+                with_end = token.start
+                break
+            token = following
+        else:
+            return None
+    else:
+        into = next(tokens, None)
+        if token is None or token.value != "INSERT" or into is None or into.value != "INTO":
+            return None
+
+    target = next(tokens, None)
+    if target is not None and target.value == "TABLE":
+        target = next(tokens, None)
+    if target is None:
+        return None
+    table_function = target.value == "FUNCTION"
+    if table_function:
+        target = next(tokens, None)
+    token = next(tokens, None)
+    if token is not None and token.value == ".":
+        target = next(tokens, None)
+        token = next(tokens, None)
+    if target is None:
+        return None
+    if table_function:
+        if token is None or token.value != "(":
+            return None
+        token = next(tokens, None)
+        if token is not None and token.value == "PARTITION":
+            token = next(
+                (
+                    item
+                    for item in tokens
+                    if item.value in {"RETURNING", "SELECT", "VALUES", "FORMAT", "WITH", "FROM"}
+                ),
+                None,
+            )
+    if token is not None and token.value == "(":
+        token = next(tokens, None)  # Optional list of target columns.
+    if token is None or token.value != "RETURNING":
+        return None
+    clause = next(tokens, None)
+    if clause is None or clause.value != "(":
+        return None  # Let ClickHouse report the syntax error.
+
+    source = next(tokens, None)
+    if source is not None and source.value == "SETTINGS":
+        previous = ","
+        for item in tokens:
+            if previous not in {"=", ","} and item.value in {
+                "VALUES",
+                "FORMAT",
+                "SELECT",
+                "WITH",
+                "FROM",
+                "(",
+            }:
+                source = item
+                break
+            previous = item.value
+    if source is None:
+        return False, query
+    if source.value == "VALUES":
+        if batch and _VALUES_PLACEHOLDER_RE.match(query, source.end):
+            return True, query[: source.end]
+        remaining = _sql_tokens(query, source.end)
+        first_tail = next(remaining, None)
+        return first_tail is None or (
+            first_tail.value == ";" and next(remaining, None) is None
+        ), query
+    if source.value == "FORMAT":
+        name = next(tokens, None)
+        return name is not None and not query[name.end :].strip(), query
+    if source.value == "FROM":
+        first = next(tokens, None)
+        if first is not None and first.value == "INFILE":
+            raise ProgrammingError(
+                "INSERT RETURNING FROM INFILE is not supported; pass separate data instead"
+            )
+    if source.value in {"SELECT", "WITH", "FROM", "("}:
+        input_position = _input_call_position(query, source.start)
+        if input_position is None and with_end is not None:
+            # ParserInsertQuery attaches a leading WITH expression list to the source SELECT.
+            input_position = _input_call_position(query, 0, with_end)
+        if input_position is not None:
+            if not _has_native_input_format(query, tokens, input_position):
+                raise ProgrammingError(
+                    "INSERT RETURNING with input() requires separate data and a trailing FORMAT Native"
+                )
+            return True, query
+    return False, query
+
+
+def _prepare_insert_returning(query: str, has_data: bool) -> tuple[str, bool]:
+    returning = _insert_returning_query(query, batch=has_data)
+    if returning is None:
+        return query, False
+    upload, query = returning
+    if upload and not has_data:
+        raise ProgrammingError(
+            "INSERT RETURNING needs separate data; pass an empty list for zero rows"
+        )
+    if has_data and not upload:
+        raise ProgrammingError(
+            "Cannot pass separate data to INSERT RETURNING with inline data or SELECT"
+        )
+    return query, upload
 
 
 class QueryProcessingStage:
@@ -830,22 +1040,50 @@ class Connection:
         else:
             return True
 
-    async def _receive_packet(self):
+    async def _receive_packet(self, *, finalize_query=True, while_sending=None):
         try:
-            return await asyncio.wait_for(
-                self._receive_packet_impl(), timeout=self.send_receive_timeout
+            receive = (
+                self._receive_packet_impl()
+                if finalize_query
+                else self._receive_packet_impl(finalize_query=False)
             )
+            if while_sending is None or while_sending.done():
+                return await asyncio.wait_for(receive, timeout=self.send_receive_timeout)
+
+            # RETURNING can send nothing until the client finishes uploading. Only
+            # time this read after the writer has flushed all the outgoing data.
+            packet = asyncio.create_task(receive)
+            try:
+                await asyncio.wait((packet, while_sending), return_when=asyncio.FIRST_COMPLETED)
+                return await asyncio.wait_for(packet, timeout=self.send_receive_timeout)
+            finally:
+                if not packet.done():
+                    packet.cancel()
+                await asyncio.gather(packet, return_exceptions=True)
         except asyncio.CancelledError:
-            self.terminate()
+            if finalize_query:
+                self.terminate()
             raise
         except asyncio.TimeoutError as e:
-            self.terminate()
+            if finalize_query:
+                self.terminate()
             raise SocketTimeoutError(str(e)) from e
         except (ConnectionError, OSError) as e:
-            await self.disconnect()
+            if finalize_query:
+                await self.disconnect()
             raise NetworkError(str(e)) from e
 
-    async def _receive_packet_impl(self):
+    def _finish_query(self):
+        # Deferred results can return to the caller before the server accepts USE.
+        if self._query_for_database_tracking is not None:
+            self.track_current_database(self._query_for_database_tracking)
+            self._query_for_database_tracking = None
+        self._cancel_target = None
+        self.is_query_executing = False
+        if self.reader is not None:
+            self.reader._reset_buffer()
+
+    async def _receive_packet_impl(self, *, finalize_query=True):
         packet = Packet()
         client_timings = self.last_query.client_timings if self.last_query is not None else None
         metrics_baseline = None
@@ -887,16 +1125,8 @@ class Connection:
             )
             self.log_block(block)
         elif packet_type == ServerPacket.END_OF_STREAM:
-            # Deferred results can return to the caller before the server accepts USE.
-            if self._query_for_database_tracking is not None:
-                self.track_current_database(self._query_for_database_tracking)
-                self._query_for_database_tracking = None
-            self._cancel_target = None
-            self.is_query_executing = False
-            # Clear reader buffer so trailing bytes from this query do not
-            # leak into the next query on the same connection.
-            if self.reader is not None:
-                self.reader._reset_buffer()
+            if finalize_query:
+                self._finish_query()
         elif packet_type == ServerPacket.TABLE_COLUMNS:
             packet.multistring_message = await self.receive_multistring_message(packet_type)
         elif packet_type == ServerPacket.PART_UUIDS:
@@ -909,7 +1139,8 @@ class Connection:
             ServerPacket.MERGE_TREE_ALL_RANGES_ANNOUNCEMENT,
             ServerPacket.MERGE_TREE_READ_TASK_REQUEST,
         ):
-            await self.disconnect()
+            if finalize_query:
+                await self.disconnect()
             raise UnexpectedPacketFromServerError(
                 f"Unsupported packet {ServerPacket.to_str(packet_type)} from server {self.get_server()}"
             )
@@ -929,7 +1160,8 @@ class Connection:
                 logger.info("Server timezone changed to %s", timezone)
                 self.server_info.session_timezone = timezone
         else:
-            await self.disconnect()
+            if finalize_query:
+                await self.disconnect()
             raise UnknownPacketFromServerError(
                 f"Unknown packet {packet_type} from server {self.get_server()}"
             )
@@ -1165,12 +1397,17 @@ class Connection:
         self._query_for_database_tracking = None
         self._metrics_query_sent_at = None
 
-    def terminate(self):
+    @staticmethod
+    def _abort_transport(writer: Optional[BufferedWriter]) -> None:
         try:
-            if self.writer is not None and self.writer.writer is not None:
-                self.writer.writer.transport.abort()
+            if writer is not None and writer.writer is not None:
+                writer.writer.transport.abort()
         except (OSError, RuntimeError) as exc:
             logger.debug("Could not abort socket", exc_info=exc)
+
+    def terminate(self):
+        try:
+            self._abort_transport(self.writer)
         finally:
             self.reset_state()
 
@@ -1269,9 +1506,8 @@ class Connection:
                          It also allows to INSERT data in columnar form.
                          Defaults to ``False`` (row-like form).
 
-        :return: * number of inserted rows for INSERT queries with data.
-                   Returning rows count from INSERT FROM SELECT is not
-                   supported.
+        :return: * number of inserted rows for INSERT queries with data and no RETURNING.
+                   INSERT with RETURNING yields a result set like SELECT.
                  * if `with_column_types=False`: `list` of `tuples` with
                    rows/columns.
                  * if `with_column_types=True`: `tuple` of 2 elements:
@@ -1282,11 +1518,10 @@ class Connection:
         """
 
         start_time = time()
+        # INSERT data is a list, tuple or generator; ordinary query parameters are a mapping.
+        is_insert = isinstance(args, (list, tuple, GeneratorType))
+        query, returning = _prepare_insert_returning(query, is_insert)
         async with ExecuteContext(self, query, settings):
-            # INSERT queries can use list/tuple/generator of list/tuples/dicts.
-            # For SELECT parameters can be passed in only in dict right now.
-            is_insert = isinstance(args, (list, tuple, GeneratorType))
-
             if is_insert:
                 rv = await self.process_insert_query(
                     query,
@@ -1296,6 +1531,8 @@ class Connection:
                     types_check=types_check,
                     columnar=columnar,
                     query_owner=_query_owner,
+                    returning=returning,
+                    with_column_types=with_column_types,
                 )
             else:
                 rv = await self.process_ordinary_query(
@@ -1365,6 +1602,7 @@ class Connection:
         :return: :ref:`progress-query-result` proxy.
         """
 
+        query, _ = _prepare_insert_returning(query, False)
         async with ExecuteContext(self, query, settings):
             return await self.process_ordinary_query_with_progress(
                 query,
@@ -1557,10 +1795,7 @@ class Connection:
     @staticmethod
     def normalize_insert_query_for_data(query: str) -> str:
         match = _INSERT_VALUES_PLACEHOLDER_RE.match(query)
-        if match is None:
-            return query
-
-        return match.group("prefix").rstrip()
+        return match.group("prefix").rstrip() if match is not None else query
 
     async def process_insert_query(
         self,
@@ -1572,10 +1807,23 @@ class Connection:
         columnar=False,
         *,
         query_owner: Optional[object] = None,
+        returning: bool = False,
+        with_column_types: bool = False,
     ):
-        query_without_data = self.normalize_insert_query_for_data(query_without_data)
+        duplex = (
+            returning
+            and self.server_info.used_revision >= constants.DBMS_MIN_REVISION_WITH_INSERT_RETURNING
+        )
+        if not returning:
+            query_without_data = self.normalize_insert_query_for_data(query_without_data)
         await self.send_query(query_without_data, query_id=query_id)
         await self.send_external_tables(external_tables, types_check=types_check)
+
+        if duplex:
+            sample_block = await self.receive_sample_block(wait_for_timezone=True)
+            return await self._process_insert_returning(
+                sample_block, data, types_check, columnar, with_column_types, query_owner
+            )
 
         sample_block = await self.receive_sample_block()
         if sample_block:
@@ -1601,27 +1849,131 @@ class Connection:
             )
             raise UnexpectedPacketFromServerError(message)
 
-    async def receive_sample_block(self):
+    async def receive_sample_block(self, *, wait_for_timezone=False):
+        sample = None
         while True:
-            packet = await self._receive_packet()
+            packet = (
+                await self._receive_packet(finalize_query=False)
+                if wait_for_timezone
+                else await self._receive_packet()
+            )
 
-            if packet.type == ServerPacket.DATA:
-                return packet.block
-
+            if packet.type == ServerPacket.DATA and sample is None:
+                if not wait_for_timezone:
+                    return packet.block
+                sample = packet.block
+            elif packet.type == ServerPacket.TIMEZONE_UPDATE:
+                if sample is not None:
+                    return sample  # Even an empty update marks the end of the input header.
             elif packet.type == ServerPacket.EXCEPTION:
                 raise packet.exception
-            elif packet.type == ServerPacket.LOG:
-                pass
-            elif packet.type == ServerPacket.TABLE_COLUMNS:
-                pass
-
-            else:
-                message = self.unexpected_packet_message(
-                    "Data, Exception or TableColumns", packet.type
+            elif packet.type == ServerPacket.PROGRESS:
+                self.last_query.store_progress(packet.progress)
+            elif packet.type not in (
+                ServerPacket.LOG,
+                ServerPacket.TABLE_COLUMNS,
+                ServerPacket.PROFILE_EVENTS,
+            ):
+                expected = "TimezoneUpdate" if sample is not None else "insert sample Data"
+                raise UnexpectedPacketFromServerError(
+                    self.unexpected_packet_message(expected, packet.type)
                 )
-                raise UnexpectedPacketFromServerError(message)
 
-    async def send_data(self, sample_block, data, types_check=False, columnar=False):
+    async def _process_insert_returning(
+        self, sample, data, types_check, columnar, with_column_types, query_owner
+    ):
+        ending_upload = response_finished = False
+
+        def mark_terminator():
+            nonlocal ending_upload
+            ending_upload = True
+
+        async def upload():
+            await self.send_data(
+                sample,
+                data,
+                types_check=types_check,
+                columnar=columnar,
+                before_terminator=mark_terminator,
+            )
+            if not response_finished:
+                self._allow_query_cancel(query_owner)
+
+        async def data_packets():
+            while True:
+                packet = await self._receive_packet(finalize_query=False, while_sending=writer)
+                if packet.type == ServerPacket.END_OF_STREAM:
+                    if not ending_upload:
+                        raise UnexpectedPacketFromServerError(
+                            "Received EndOfStream before the INSERT RETURNING upload ended"
+                        )
+                    return
+                if packet.type == ServerPacket.EXCEPTION:
+                    raise packet.exception
+                if packet.type == ServerPacket.PROGRESS:
+                    self.last_query.store_progress(packet.progress)
+                elif packet.type == ServerPacket.PROFILE_INFO:
+                    self.last_query.store_profile(packet.profile_info)
+                elif packet.type == ServerPacket.DATA:
+                    yield packet
+
+        async def receive():
+            nonlocal response_finished
+            try:
+                return await QueryResult(
+                    self.reader,
+                    data_packets(),
+                    with_column_types=with_column_types,
+                    columnar=columnar,
+                ).get_result()
+            finally:
+                response_finished = True
+                self._cancel_target = None
+
+        transport_writer = self.writer
+        writer = asyncio.create_task(upload())
+        reader = asyncio.create_task(receive())
+        pending = {writer, reader}
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if reader in done:
+                    reader.result()
+                if writer in done:
+                    writer.result()
+        except (Exception, asyncio.CancelledError, KeyboardInterrupt):
+            response_finished = True
+            self._cancel_target = None
+            # Wake pending socket I/O even if wait_for races with cancellation on
+            # older Python versions. Abort now, but keep busy until both tasks stop.
+            self._abort_transport(transport_writer)
+            for task in pending:
+                task.cancel()
+            # A repeated caller cancellation must not interrupt the join.
+            cleanup = asyncio.gather(writer, reader, return_exceptions=True)
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if self.writer is transport_writer:
+                self.reset_state()
+            if cancelled:
+                raise asyncio.CancelledError()
+            raise
+        self._finish_query()
+        return reader.result()
+
+    async def send_data(
+        self,
+        sample_block,
+        data,
+        types_check=False,
+        columnar=False,
+        *,
+        before_terminator: Optional[Callable[[], None]] = None,
+    ):
         inserted_rows = 0
 
         client_settings = self.context.client_settings
@@ -1637,7 +1989,9 @@ class Connection:
             await self.send_block(block)
             inserted_rows += block.num_rows
 
-        # Empty block means end of data.
+        # The peer may see the terminator before the local drain completes.
+        if before_terminator is not None:
+            before_terminator()
         await self.send_block(block_cls())
         return inserted_rows
 
@@ -1739,9 +2093,9 @@ class Connection:
         :return: :ref:`iter-query-result` proxy.
         """
 
+        is_insert = isinstance(args, (list, tuple, GeneratorType))
+        query, returning = _prepare_insert_returning(query, is_insert)
         async with ExecuteContext(self, query, settings):
-            is_insert = isinstance(args, (list, tuple, GeneratorType))
-
             if is_insert:
                 return await self.process_insert_query(
                     query,
@@ -1751,6 +2105,8 @@ class Connection:
                     types_check=types_check,
                     columnar=False,
                     query_owner=_query_owner,
+                    returning=returning,
+                    with_column_types=with_column_types,
                 )
             else:
                 return await self.iter_process_ordinary_query(

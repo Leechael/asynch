@@ -1,7 +1,7 @@
 # ClickHouse Native Protocol Revision Ledger
 
 This ledger tracks native protocol revisions after the previous `asynch`
-baseline (`54468`) through the default client revision (`54492`). The reader
+baseline (`54468`) through the default client revision (`54497`). The reader
 follows the per-column kinds that the server actually sends.
 
 Primary sources:
@@ -40,6 +40,11 @@ Primary sources:
 | 54490 | `DBMS_MIN_REVISION_WITH_HTTP_HANDLER_IN_CLIENT_INFO` | HTTP `ClientInfo` adds `http_handler_name` and `http_request_url`; TCP `ClientInfo` omits both. | HTTP-origin `ClientInfo` only | Accounted: no TCP fields | Byte alignment at the gate and a real TCP query at `54491` |
 | 54491 | `DBMS_MIN_REVISION_WITH_QUANTILE_DETERMINISTIC_SKIP_DEGREE` | Version 1 of the `quantileDeterministic` aggregate state appends its `UInt8` skip degree after the samples; version 0 omits it. | Native aggregate state payload | Unsupported on both sides of the gate; supported aggregate states are unchanged | Source check; no expansion of state support |
 | 54492 | `DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION` | Native String streams carry cumulative little-endian UInt64 byte offsets, then concatenated bytes. Some internal String streams keep default serialization. | both | Implemented on the negotiated revision | Independent real server SELECT and Native INSERT validation below and at the gate; exact and malformed wire fixtures |
+| 54493 | `DBMS_MIN_REVISION_WITH_UNIQ_STATE_VERSION_1` | `uniq` can carry a version 1 state with 64-bit hashes. Native state type names can become `AggregateFunction(1, uniq, ...)`. | Native aggregate state payload | `uniq` states remain unsupported, with or without a version | Real `count`/`sum`/`avg` state queries and unsupported state recovery |
+| 54494 | `DBMS_MIN_REVISION_WITH_MERGE_COMBINATOR_STATE_VERSION` | The `-Merge` combinator forwards the wrapped function's state version rather than reporting 0. | Native aggregate state payload | No layout change for supported `count`, `sum`, and `avg` states | Source check and real supported state queries across both gates |
+| 54495 | `DBMS_MIN_REVISION_WITH_INSERT_RETURNING` | An INSERT with separately sent data has an input sample and timezone announcement, followed by SELECT-style result packets that may arrive before upload ends. No new packet IDs. | both | Implemented: concurrent upload and result read, buffered cursor result | Early multi-block output, separate schemas, timezone, errors/cancel, and the 54494 boundary |
+| 54496 | `DBMS_MIN_PROTOCOL_VERSION_WITH_PROFILE_EVENTS_IN_SECONDARY_INSERT` | A shard can send its final `ProfileEvents` report to the distributed INSERT initiator after consuming the upload. | interserver only | Accounted: normal client-side profile packet layout is unchanged | `TCPHandler::sendInsertProfileEvents` and `RemoteInserter::onFinish` source check |
+| 54497 | `DBMS_MIN_REVISION_WITH_CURRENT_AGGREGATION_VARIANT_SELECTION_METHOD` | Stable servers support a new two-level aggregation key selection method. Distributed queries disable two-level merging for incompatible peers. This is the same upstream symbol as LTS revision `54489`, not another `BlockInfo` field. | interserver only | Accounted: negotiated client default, no new direct-client fields | Source check on both tags and real stable negotiation |
 
 ## Direct TCP evidence for 54482 and 54483
 
@@ -175,4 +180,29 @@ JSON or interpretation of opaque shared-data values.
 The reader validates each offset batch and reads each value without allocating a
 second full-column payload. It enforces the Native row limit as a String offset
 count limit and the upstream `2^48`-byte total payload limit, without allocating
-from the declared total. Revisions higher than `54492` remain capped.
+from the declared total.
+
+## Stable native revisions 54493–54497
+
+The pinned [26.11.12.3 protocol definitions](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Core/ProtocolDefines.h)
+are the source for the stable cutoff; the LTS `54489` cutoff is recorded
+separately. [NativeWriter](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Formats/NativeWriter.cpp#L167)
+selects versions only for versioned aggregate states. The [Merge combinator](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/AggregateFunctions/Combinators/AggregateFunctionMerge.h#L46)
+forwards the nested version at `54494`; `count`, `sum`, and `avg` are unaffected.
+Unsupported states cannot be skipped safely; a failed decode closes the
+connection instead of reusing a partially consumed stream.
+
+For a separate upload, [TCPHandler](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Server/TCPHandler.cpp#L783)
+sends the input sample and `TimezoneUpdate` (possibly empty) before the output
+header. The client applies the announcement before encoding rows. The
+[ordinary result loop](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Server/TCPHandler.cpp#L1767)
+can write output rows while the client is still sending. The client reads them
+concurrently and keeps the connection busy until both upload flush and response
+completion. The final server Data block is not EOS; Totals/Extremes do not count
+as returned rows. The [upstream client test](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/tests/queries/0_stateless/05402_insert_returning_client.sh#L22)
+exercises both `input()` and a large simultaneous transfer.
+
+For `54496`, [RemoteInserter](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/QueryPipeline/RemoteInserter.cpp#L173)
+consumes the new final shard report. For `54497`, [MultiplexedConnections](https://github.com/ClickHouse/ClickHouse/blob/v26.11.12.3-stable/src/Client/MultiplexedConnections.cpp#L169)
+negotiates the interserver aggregation method. Neither adds direct-client wire
+fields.

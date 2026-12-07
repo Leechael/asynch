@@ -193,6 +193,29 @@ async def test_cursor_insert_count_has_no_description_and_cannot_fetch():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["execute", "executemany"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cursor_consumes_buffered_insert_returning(method, stream):
+    conn = Connection()
+    cursor = conn.cursor(cursor=DictCursor)
+    cursor.set_stream_results(stream, 17)
+    wire = conn._connection
+    execute = AsyncMock(return_value=([(5,)], [("result", "UInt16")]))
+    if stream:
+        wire.execute_iter = execute
+    else:
+        wire.execute = execute
+
+    assert await getattr(cursor, method)("INSERT INTO t RETURNING (SELECT 5) VALUES", [(1,)]) == 1
+    assert execute.await_args.kwargs["with_column_types"] is True
+    assert cursor.description[0][:2] == ("result", "UInt16")
+    assert await cursor.fetchone() == {"result": 5}
+    assert await cursor.fetchall() == []
+    assert cursor._stream_results is stream
+    assert cursor._max_row_buffer == 17
+
+
+@pytest.mark.asyncio
 async def test_dict_cursor_no_result_set_raises_programming_error():
     cursor = DictCursor()
 

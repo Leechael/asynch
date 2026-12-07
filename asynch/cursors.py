@@ -109,8 +109,8 @@ class Cursor:
             logger.info("%r", args)
         return self._rowcount
 
-    async def _process_response(self, response, executemany=False):
-        if executemany or isinstance(response, int):
+    async def _process_response(self, response):
+        if isinstance(response, int):
             self._rowcount = response
             response = None
 
@@ -120,17 +120,18 @@ class Cursor:
             self._columns = self._types = self._rows = []
             return
 
-        if self._stream_results:
+        # Native INSERT RETURNING is buffered, even with streaming enabled for SELECT.
+        self._result_streaming = self._stream_results and not isinstance(response, tuple)
+        if self._result_streaming:
             columns_with_types = await response.get_columns_with_types()
             rows = response
-
         else:
             rows, columns_with_types = response
         self._has_result_set = bool(columns_with_types)
         self._columns_with_types = columns_with_types if self._has_result_set else None
         if columns_with_types:
             self._columns, self._types = zip(*columns_with_types)
-            if not self._stream_results:
+            if not self._result_streaming:
                 self._rowcount = len(rows)
         else:
             self._columns = self._types = []
@@ -145,8 +146,8 @@ class Cursor:
         execute, execute_kwargs = self._prepare(context)
 
         try:
-            response = await execute(query, args=args, **execute_kwargs)
-            await self._process_response(response, executemany=True)
+            response = await execute(query, args=args, with_column_types=True, **execute_kwargs)
+            await self._process_response(response)
         finally:
             self._end_query()
         if self._echo:
@@ -157,7 +158,7 @@ class Cursor:
     async def fetchone(self):
         self._check_result_set_available()
 
-        if self._stream_results:
+        if self._result_streaming:
             try:
                 return await self._rows.next()
             except Exception:
@@ -175,7 +176,7 @@ class Cursor:
         if size == 0:
             return []
 
-        if self._stream_results:
+        if self._result_streaming:
             rv = []
             async for i in self._rows:  # type: ignore
                 rv.append(i)
@@ -194,7 +195,7 @@ class Cursor:
     async def fetchall(self):
         self._check_result_set_available()
 
-        if self._stream_results:
+        if self._result_streaming:
             return [row async for row in self._rows]
 
         rv = self._rows
@@ -215,6 +216,7 @@ class Cursor:
         self._rowcount = -1
 
         self._stream_results = False
+        self._result_streaming = False
         self._max_row_buffer = 0
         self._settings = None
         self._query_id = ""
@@ -334,6 +336,10 @@ class Cursor:
 
     def _begin_query(self):
         self._state = CursorStatus.running
+        self._has_result_set = self._result_streaming = False
+        self._columns_with_types = None
+        self._columns = self._types = self._rows = []
+        self._rowcount = -1
 
     def _end_query(self):
         self._state = CursorStatus.finished

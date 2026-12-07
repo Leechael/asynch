@@ -1,5 +1,13 @@
 # ChangeLog
 
+## Unreleased
+
+- Advance the default ClickHouse native protocol revision to `54497`.
+- Support `INSERT … RETURNING` with separately uploaded Native blocks at
+  negotiated revision `54495` or above. `execute()` and `executemany()` expose
+  the returned rows, column metadata, and returned-row count. Plain INSERT
+  counts and `AggregateFunction` state coverage are unchanged.
+
 ## 0.4
 
 ### 0.4.0
