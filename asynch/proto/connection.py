@@ -16,7 +16,9 @@ from weakref import ReferenceType, ref
 
 from asynch.errors import (
     ErrorCode,
+    InterfaceError,
     NetworkError,
+    OperationalError,
     PartiallyConsumedQueryError,
     ProgrammingError,
     ServerException,
@@ -807,53 +809,112 @@ class Connection:
             tcp_keepalive = 0x10
             sock.setsockopt(socket.IPPROTO_TCP, tcp_keepalive, interval_sec)
 
+    def _check_ping_ready(self) -> None:
+        owner = self._loop
+        if owner is not None and owner is not asyncio.get_running_loop():
+            if not owner.is_closed():
+                raise InterfaceError("Cannot ping a connection owned by another event loop")
+            self._connect_attempt = None
+            self.reset_state()
+            raise NetworkError("Cannot ping a connection whose event loop is closed")
+        if self.is_query_executing:
+            raise PartiallyConsumedQueryError()
+        if not self.connected or owner is None:
+            raise NetworkError("Cannot ping a connection that is not ready")
+
+    async def check_ping(self) -> None:
+        """Check an existing session without opening or replacing it."""
+        self._check_ping_ready()
+        writer = self.writer
+        self._refresh_lock_for_running_loop()
+        async with self._lock:
+            self._check_ping_ready()
+            if self.writer is not writer:
+                raise NetworkError("Connection changed before Ping")
+            try:
+                await self._ping_transport()
+            except UnexpectedPacketFromServerError as exc:
+                raise NetworkError(exc.message) from exc
+
     async def ping(self) -> bool:
+        """Probe for query setup, which already holds the connection lock."""
         if self.is_query_executing:
             logger.debug("Cannot ping %s while a query is executing", self)
             return False
+        try:
+            await self._ping_transport()
+        except (NetworkError, SocketTimeoutError) as exc:
+            logger.debug("Ping failed", exc_info=exc)
+            return False
+        return True
+
+    async def _ping_transport(self) -> None:
+        reader, writer = self.reader, self.writer
+        if not self.connected or reader is None or writer is None:
+            raise NetworkError("Cannot ping a connection that is not ready")
+
+        def check_transport():
+            if self.writer is not writer:
+                raise NetworkError("Connection changed during Ping")
 
         async def exchange_ping():
-            await self.writer.write_varint(ClientPacket.PING)
-            await self.writer.flush()
-            packet_type = await self.reader.read_varint()
-            while packet_type == ServerPacket.PROGRESS:
+            check_transport()
+            await writer.write_varint(ClientPacket.PING)
+            check_transport()
+            await writer.flush()
+            while True:
+                check_transport()
+                packet_type = await reader.read_varint()
+                if packet_type != ServerPacket.PROGRESS:
+                    return packet_type
+                check_transport()
                 await self.receive_progress()
-                packet_type = await self.reader.read_varint()
-            return packet_type
 
+        exchange = None
+        succeeded = False
         try:
-            if self.reader.reader.at_eof():
-                logger.debug("%s at EOF", self.reader)
-                await self.disconnect()
-                return False
+            read_error = reader.reader.exception()
+            if read_error is not None:
+                raise read_error
+            if reader.reader.at_eof():
+                raise EOFError("Socket reached EOF before Ping")
+            if writer.writer is None or writer.writer.is_closing():
+                raise ConnectionError("Socket is closed before Ping")
+            if self.sync_request_timeout is not None and self.sync_request_timeout <= 0:
+                raise asyncio.TimeoutError
 
-            packet_type = await asyncio.wait_for(exchange_ping(), timeout=self.sync_request_timeout)
+            exchange = asyncio.create_task(exchange_ping())
+            # wait_for() can swallow caller cancellation when Pong arrives in
+            # the same loop turn on older Python versions.
+            done, _ = await asyncio.wait((exchange,), timeout=self.sync_request_timeout)
+            if not done:
+                raise asyncio.TimeoutError
+            packet_type = exchange.result()
+            check_transport()
             if packet_type != ServerPacket.PONG:
                 msg = self.unexpected_packet_message("Pong", packet_type)
                 raise UnexpectedPacketFromServerError(msg)
-            return True
-        except AttributeError:
-            logger.debug("The connection %s is not open", self)
-        except IndexError as e:
-            logger.debug(
-                "Ping package smaller than expected or empty. "
-                "There may be connection or network problems - "
-                "we believe that the connection is incorrect.",
-                exc_info=e,
-            )
-        except (asyncio.TimeoutError, SocketTimeoutError) as e:
-            logger.debug("Ping timed out", exc_info=e)
-            self.terminate()
-        except asyncio.CancelledError:
-            self.terminate()
-            raise
-        except (ConnectionError, OSError, RuntimeError) as e:
-            # If raised RuntimeError with "TCPTransport the handler is closed" - just returning false,
-            # because this is a connection loss case
-            if isinstance(e, RuntimeError) and "TCPTransport closed=True" not in str(e):
-                raise e
-            logger.debug("Socket closed", exc_info=e)
-        return False
+            succeeded = True
+        except asyncio.TimeoutError as exc:
+            raise SocketTimeoutError("Socket timed out during Ping") from exc
+        except (EOFError, OSError, OperationalError, IndexError) as exc:
+            if isinstance(exc, (NetworkError, SocketTimeoutError)):
+                raise
+            raise NetworkError(f"Ping failed: {exc}") from exc
+        except RuntimeError as exc:
+            # uvloop reports writes to a closed transport as RuntimeError.
+            if "TCPTransport closed=True" not in str(exc):
+                raise
+            raise NetworkError(f"Ping failed: {exc}") from exc
+        finally:
+            if not succeeded and self.writer is writer:
+                self.terminate()
+            if exchange is not None:
+                if not exchange.done():
+                    exchange.cancel()
+                    await asyncio.gather(exchange, return_exceptions=True)
+                elif not exchange.cancelled():
+                    exchange.exception()
 
     async def receive_data(self, raw=False, metrics_baseline=None):
         revision = self.server_info.used_revision

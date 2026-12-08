@@ -12,6 +12,7 @@ from asynch.errors import (
     ChecksumDoesntMatchError,
     DataError,
     ErrorCode,
+    InterfaceError,
     NetworkError,
     OperationalError,
     PartiallyConsumedQueryError,
@@ -49,8 +50,8 @@ def _wire_stream():
     return stream
 
 
-def _query_connection(*, with_pong=True):
-    conn = ProtoConnection(metrics=True)
+def _query_connection(*, with_pong=True, conn=None):
+    conn = conn or ProtoConnection(metrics=True)
     conn.connected = True
     conn._loop = asyncio.get_running_loop()
     conn.server_info = Mock(used_revision=0)
@@ -504,6 +505,8 @@ async def test_query_without_complete_response_disconnects(method, failure):
     assert conn.database == original_database
     assert conn.last_query is None
     assert not conn.connected and not conn.is_query_executing
+    assert stream.write.call_args_list[0].args[0] == bytes([ClientPacket.PING])
+    conn.connect.assert_not_awaited()
     stream.close.assert_called_once()
 
 
@@ -629,6 +632,9 @@ async def test_connect_waits_for_complete_hello_and_negotiated_addendum(
         assert conn._connection.server_info is None
         assert stream.write.call_args.args[0][0] == ClientPacket.HELLO
         assert not connecting.done()
+        with pytest.raises(NetworkError):
+            await asyncio.wait_for(conn.ping(), timeout=0.2)
+        assert stream.write.call_count == 1
         source.feed_data(hello[-1:])
         needs_addendum = min(client_revision, server_revision) == 54458
         if needs_addendum:
@@ -636,6 +642,9 @@ async def test_connect_waits_for_complete_hello_and_negotiated_addendum(
             assert stream.write.call_args.args[0] == b"\x05quota"
             assert not conn.connected and not conn.opened
             assert not connecting.done()
+            with pytest.raises(NetworkError):
+                await asyncio.wait_for(conn.ping(), timeout=0.2)
+            assert stream.write.call_count == 2
             finish_addendum.set()
         await asyncio.wait_for(connecting, timeout=1)
         assert conn.connected and conn.opened
@@ -948,6 +957,7 @@ async def test_force_connect_probes_before_starting_query():
 
     await conn.force_connect()
 
+    conn.ping.assert_awaited_once_with()
     assert conn.is_query_executing is True
 
 
@@ -1173,19 +1183,16 @@ async def test_hello_drain_timeout_aborts_before_connect_failover(monkeypatch):
 
 @pytest.mark.parametrize("sync_request_timeout,send_receive_timeout", [(0.01, 1), (1, 0.01)])
 async def test_ping_write_honors_both_timeouts(sync_request_timeout, send_receive_timeout):
-    conn = ProtoConnection(
+    _, conn, _, stream = _public_ping_connection(
         sync_request_timeout=sync_request_timeout, send_receive_timeout=send_receive_timeout
     )
-    conn.connected = True
-    conn.reader = Mock(read_varint=AsyncMock())
-    conn.reader.reader.at_eof.return_value = False
 
     async def stall():
         await asyncio.Event().wait()
 
-    stream = Mock(drain=AsyncMock(side_effect=stall), wait_closed=AsyncMock(side_effect=stall))
-    conn.writer = BufferedWriter(stream, timeout=send_receive_timeout)
+    stream.drain.side_effect = stream.wait_closed.side_effect = stall
     reader = conn.reader
+    reader.read_varint = AsyncMock()
 
     assert await asyncio.wait_for(conn.ping(), timeout=0.5) is False
 
@@ -1196,43 +1203,276 @@ async def test_ping_write_honors_both_timeouts(sync_request_timeout, send_receiv
     reader.read_varint.assert_not_awaited()
 
 
-async def test_ping_honors_sync_request_timeout():
-    conn = ProtoConnection(sync_request_timeout=0.001)
-    conn.connected = True
-    conn.reader = Mock()
-    conn.reader.reader.at_eof.return_value = False
-
-    async def never_returns():
-        await asyncio.sleep(1)
-
-    conn.reader.read_varint = never_returns
-    conn.writer = Mock()
-    conn.writer.write_varint = AsyncMock()
-    conn.writer.flush = AsyncMock()
-    conn.writer.close = AsyncMock()
+@pytest.mark.parametrize("with_progress", [False, True])
+async def test_ping_honors_sync_request_timeout(with_progress):
+    _, conn, source, _ = _public_ping_connection(sync_request_timeout=0.02)
+    if with_progress:
+        source.feed_data(bytes([ServerPacket.PROGRESS]))  # No payload arrives.
 
     assert await conn.ping() is False
     assert conn.connected is False
 
 
-async def test_ping_timeout_covers_progress_payload():
-    conn = ProtoConnection(sync_request_timeout=0.001)
-    conn.connected = True
-    conn.reader = Mock()
-    conn.reader.reader.at_eof.return_value = False
-    conn.reader.read_varint = AsyncMock(return_value=ServerPacket.PROGRESS)
+def _public_ping_connection(*, with_pong=False, **kwargs):
+    conn = Connection(**kwargs)
+    proto, source, stream = _query_connection(with_pong=with_pong, conn=conn._connection)
+    proto.writer.timeout = proto.send_receive_timeout
+    return conn, proto, source, stream
 
-    async def never_returns():
-        await asyncio.sleep(1)
 
-    conn.receive_progress = never_returns
-    conn.writer = Mock()
-    conn.writer.write_varint = AsyncMock()
-    conn.writer.flush = AsyncMock()
-    conn.writer.close = AsyncMock()
+@pytest.mark.parametrize("revision,fields", [(54455, 5), (54460, 6), (54497, 7)])
+async def test_public_ping_writes_only_one_native_packet(revision, fields):
+    conn, proto, source, stream = _public_ping_connection()
+    proto.server_info.used_revision = revision
+    source.feed_data(bytes([ServerPacket.PROGRESS, *range(fields), ServerPacket.PONG]))
 
-    assert await conn.ping() is False
-    assert conn.connected is False
+    assert await conn.ping() is None
+
+    stream.write.assert_called_once_with(bytes([ClientPacket.PING]))
+    proto.connect.assert_not_awaited()
+    assert conn.connected and not conn.opened
+
+
+@pytest.mark.parametrize(
+    "failure,expected,cause,writes",
+    [
+        ("eof", NetworkError, EOFError, 0),
+        ("partial", NetworkError, OperationalError, 1),
+        ("reset", NetworkError, ConnectionResetError, 1),
+        ("packet", NetworkError, UnexpectedPacketFromServerError, 1),
+        ("read_timeout", SocketTimeoutError, asyncio.TimeoutError, 1),
+        ("write_timeout", SocketTimeoutError, asyncio.TimeoutError, 1),
+    ],
+)
+async def test_public_ping_fences_failed_wire_and_preserves_cause(failure, expected, cause, writes):
+    write_timeout = failure == "write_timeout"
+    conn, proto, source, stream = _public_ping_connection(
+        sync_request_timeout=1 if write_timeout else 0.02,
+        send_receive_timeout=0.02 if write_timeout else 1,
+    )
+    reset = ConnectionResetError("peer reset during Ping")
+
+    async def drain():
+        if failure == "reset":
+            source.set_exception(reset)
+        elif write_timeout:
+            await asyncio.Event().wait()
+
+    stream.drain.side_effect = drain
+    if failure == "partial":
+        source.feed_data(b"\x80")
+    if failure in {"eof", "partial"}:
+        source.feed_eof()
+    elif failure == "packet":
+        source.feed_data(bytes([ServerPacket.END_OF_STREAM]))
+
+    with pytest.raises(expected) as exc_info:
+        await conn.ping()
+
+    assert isinstance(exc_info.value.__cause__, cause)
+    if failure == "reset":
+        assert exc_info.value.__cause__ is reset
+    assert not conn.connected and proto.reader is proto.writer is None
+    assert [call.args[0] for call in stream.write.call_args_list] == [
+        bytes([ClientPacket.PING])
+    ] * writes
+    stream.transport.abort.assert_called_once()
+    stream.close.assert_not_called()
+    stream.wait_closed.assert_not_awaited()
+    proto.connect.assert_not_awaited()
+
+
+async def test_public_ping_and_refresh_leave_streamed_query_readable():
+    conn, proto, source, stream = _public_ping_connection(with_pong=True)
+    conn._opened = True
+    result = await proto.execute_iter("SELECT 1")
+    writes = stream.write.call_count
+
+    for probe in (conn.ping, conn._refresh):
+        with pytest.raises(PartiallyConsumedQueryError):
+            await probe()
+
+    assert conn.connected and conn.is_query_executing
+    assert stream.write.call_count == writes
+    stream.close.assert_not_called()
+    stream.transport.abort.assert_not_called()
+    proto.connect.assert_not_awaited()
+    source.feed_data(bytes([ServerPacket.END_OF_STREAM]))
+    assert [packet async for packet in result] == []
+    assert not conn.is_query_executing
+
+
+def test_public_ping_rejects_live_foreign_owner_without_touching_inflight_query():
+    owner = asyncio.new_event_loop()
+
+    async def start_query():
+        conn, proto, source, stream = _public_ping_connection(with_pong=True)
+        conn._opened = True
+        result = await proto.execute_iter("SELECT 1")
+        return conn, proto, source, stream, result
+
+    try:
+        conn, proto, source, stream, result = owner.run_until_complete(start_query())
+        lock, writer, reader = proto._lock, proto.writer, proto.reader
+        writes = stream.write.call_count
+
+        async def reject_probes():
+            for probe in (conn.ping, conn._refresh):
+                with pytest.raises(InterfaceError, match="event loop"):
+                    await probe()
+
+        asyncio.run(reject_probes())
+        assert (proto._lock, proto.writer, proto.reader, proto._loop) == (
+            lock,
+            writer,
+            reader,
+            owner,
+        )
+        assert conn.connected and conn.is_query_executing
+        assert stream.write.call_count == writes
+        stream.close.assert_not_called()
+        stream.transport.abort.assert_not_called()
+        proto.connect.assert_not_awaited()
+
+        async def finish_query():
+            source.feed_data(bytes([ServerPacket.END_OF_STREAM]))
+            assert [packet async for packet in result] == []
+            assert not conn.is_query_executing
+
+        owner.run_until_complete(finish_query())
+    finally:
+        owner.close()
+
+
+async def test_public_ping_fences_closed_foreign_owner_without_touching_its_stream():
+    conn, proto, source, stream = _public_ping_connection(with_pong=True)
+    owner = asyncio.new_event_loop()
+    owner.close()
+    proto._loop = owner
+    source.at_eof = Mock(side_effect=AssertionError("foreign reader accessed"))
+
+    with pytest.raises(NetworkError, match="event loop"):
+        await conn.ping()
+
+    assert not conn.connected and proto.reader is proto.writer is proto._loop is None
+    source.at_eof.assert_not_called()
+    stream.write.assert_not_called()
+    stream.close.assert_not_called()
+    stream.transport.abort.assert_not_called()
+    proto.connect.assert_not_awaited()
+
+
+async def test_public_ping_waiter_cancellation_does_not_abort_the_active_probe():
+    conn, proto, source, stream = _public_ping_connection()
+    writing = asyncio.Event()
+    stream.write.side_effect = lambda _: writing.set()
+    active = asyncio.create_task(conn.ping())
+    waiter = None
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=1)
+        waiter = asyncio.create_task(conn.ping())
+        await asyncio.sleep(0)
+        stream.write.assert_called_once()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert conn.connected
+        stream.transport.abort.assert_not_called()
+        source.feed_data(bytes([ServerPacket.PONG]))
+        assert await asyncio.wait_for(active, timeout=1) is None
+    finally:
+        tasks = [task for task in (active, waiter) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_public_ping_preserves_cancellation_when_pong_arrives_in_same_turn():
+    conn, proto, source, stream = _public_ping_connection()
+
+    async def read_pong():
+        checking.cancel("cancelled as Pong arrived")
+        return ServerPacket.PONG
+
+    async def ping_and_check_cancellation():
+        with pytest.raises(asyncio.CancelledError, match="cancelled as Pong arrived"):
+            await conn.ping()
+
+    proto.reader.read_varint = read_pong
+    checking = asyncio.create_task(ping_and_check_cancellation())
+    await checking
+
+    assert not conn.connected
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
+
+
+async def test_public_ping_does_not_fence_a_replacement_connection(monkeypatch):
+    conn, proto, source, stream = _public_ping_connection()
+    draining = asyncio.Event()
+    closed = asyncio.Event()
+    replacement_source = asyncio.StreamReader()
+    replacement_stream = _wire_stream()
+    replacement_source.feed_data(await _hello_packet(54455))
+    monkeypatch.setattr(
+        asyncio, "open_connection", AsyncMock(return_value=(replacement_source, replacement_stream))
+    )
+
+    async def finish_drain_after_close():
+        draining.set()
+        await closed.wait()
+        raise ConnectionResetError("old writer disconnected")
+
+    stream.drain.side_effect = finish_drain_after_close
+    checking = asyncio.create_task(conn.ping())
+    try:
+        await asyncio.wait_for(draining.wait(), timeout=1)
+        await conn.close()
+        # Low-level connect replaces the stream independently of the query lock.
+        await ProtoConnection.connect(proto)
+        closed.set()
+        with pytest.raises(NetworkError) as exc_info:
+            await asyncio.wait_for(checking, timeout=1)
+        assert isinstance(exc_info.value.__cause__, ConnectionResetError)
+        assert conn.connected and proto.writer.writer is replacement_stream
+        replacement_stream.transport.abort.assert_not_called()
+        replacement_source.feed_data(bytes([ServerPacket.PONG]))
+        assert await conn.ping() is None
+    finally:
+        checking.cancel()
+        await asyncio.gather(checking, return_exceptions=True)
+        conn.terminate()
+
+
+async def test_refresh_reconnects_after_a_ping_timeout():
+    conn, proto, _, stream = _public_ping_connection(sync_request_timeout=0.02)
+    conn._opened = True
+    proto.connect = AsyncMock()
+
+    await conn._refresh()
+
+    stream.transport.abort.assert_called_once()
+    proto.connect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_force_connect_preserves_reconnect_policy_after_native_probe(disabled):
+    conn, source, stream = _query_connection(with_pong=False)
+    conn.disable_reconnect = disabled
+    source.feed_eof()
+    conn.connect = AsyncMock()
+
+    if disabled:
+        with pytest.raises(NetworkError, match="reconnect is disabled"):
+            await conn.force_connect()
+        conn.connect.assert_not_awaited()
+        assert not conn.is_query_executing
+    else:
+        await conn.force_connect()
+        conn.connect.assert_awaited_once()
+        assert conn.is_query_executing
+    stream.transport.abort.assert_called_once()
+    stream.write.assert_not_called()
 
 
 async def _compressed_frame(data: bytes) -> bytearray:
