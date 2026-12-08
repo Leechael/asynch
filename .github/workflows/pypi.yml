@@ -3,7 +3,7 @@ name: pypi
 on:
   release:
     types:
-      - created
+      - published
   workflow_dispatch:
   issue_comment:
     types:
@@ -124,6 +124,20 @@ jobs:
           path: reports/
           if-no-files-found: warn
           retention-days: 30
+      - name: Verify release tag matches project version
+        if: ${{ github.event_name == 'release' }}
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          with open("pyproject.toml", "rb") as f:
+              data = tomllib.load(f)
+          version = data["project"]["version"]
+          tag = os.environ["RELEASE_TAG"].removeprefix("v")
+          assert tag == version, f"Release tag {os.environ['RELEASE_TAG']!r} does not match pyproject.toml version {version!r}"
+          print(f"Verified release tag {os.environ['RELEASE_TAG']} matches version {version}")
+          PY
       - name: Build dists
         run: make build
       - name: Upload validated dists
@@ -213,3 +227,21 @@ jobs:
             gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${pr_number}/comments" \
               --input "$payload"
           fi
+
+  publish:
+    if: ${{ github.event_name == 'release' && github.event.action == 'published' }}
+    needs: release-validation
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/ch-asyncio
+    permissions:
+      id-token: write
+    steps:
+      - name: Download validated dists
+        uses: actions/download-artifact@v4
+        with:
+          name: validated-dists-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+      - name: Publish distribution to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

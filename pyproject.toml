@@ -3,7 +3,7 @@ requires = ["pdm-backend"]
 build-backend = "pdm.backend"
 
 [project]
-name = "asynch"
+name = "ch-asyncio"
 version = "0.4.0"
 description = "An asyncio driver for ClickHouse with native TCP support"
 authors = [
@@ -12,7 +12,7 @@ authors = [
 ]
 license = {file = "LICENSE"}
 readme = "README.md"
-keywords = ["asyncio", "clickhouse", "python", "driver"]
+keywords = ["asyncio", "clickhouse", "ch-asyncio", "asynch", "python", "driver"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Framework :: AsyncIO",
@@ -43,9 +43,10 @@ dependencies = [
 compression = ["clickhouse-cityhash>=1.0.2.5,<2.0.0.0"]
 
 [project.urls]
-homepage = "https://github.com/long2ice/asynch"
-repository = "https://github.com/long2ice/asynch.git"
-documentation = "https://github.com/long2ice/asynch"
+Homepage = "https://github.com/Leechael/asynch"
+Repository = "https://github.com/Leechael/asynch"
+Changelog = "https://github.com/Leechael/asynch/blob/main/CHANGELOG.md"
+Upstream = "https://github.com/long2ice/asynch"
 
 [tool.pdm]
 distribution = true

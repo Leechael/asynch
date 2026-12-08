@@ -1,11 +1,13 @@
-# asynch
+# ch-asyncio (`asynch`)
 
+[![PyPI](https://img.shields.io/pypi/v/ch-asyncio)](https://pypi.org/project/ch-asyncio/)
 ![license](https://img.shields.io/github/license/Leechael/asynch)
 ![ci](https://github.com/Leechael/asynch/actions/workflows/ci.yml/badge.svg)
 
-`asynch` is an asyncio ClickHouse driver that speaks the native TCP protocol.
-It keeps the public import/package name from the original project, but this
-repository is now a maintained fork by **Leechael**.
+`ch-asyncio` is a maintained fork of `asynch` by **Leechael**: an asyncio
+ClickHouse driver that speaks the native TCP protocol. It is published on PyPI
+as **`ch-asyncio`** while keeping the `asynch` Python import name for drop-in
+compatibility.
 
 The upstream project at `long2ice/asynch` has been quiet for a while. This fork
 is used as the default GitHub branch because it carries protocol, DB-API, type
@@ -22,7 +24,7 @@ continues that work with a practical compatibility goal:
 - Align the DB-API surface with the parts of PEP 249 that are independent of
   sync vs async execution.
 - Keep behavior close to `clickhouse-driver` and compatible with
-  `clickhouse-sqlalchemy` async adapter work.
+  `ch-sqla` (`clickhouse-sqlalchemy` fork) async adapter work.
 - Test against both older CI ClickHouse images and newer real ClickHouse
   instances.
 
@@ -53,27 +55,32 @@ This branch contains substantial changes compared with the original project:
 
 ## Installation
 
-Until this fork is published under its own release channel, install it directly
-from GitHub:
+Install from PyPI:
 
 ```shell
-pip install "asynch @ git+https://github.com/Leechael/asynch.git"
+pip install ch-asyncio
 ```
 
 With optional cityhash support for ClickHouse compression:
 
 ```shell
-pip install "asynch[compression] @ git+https://github.com/Leechael/asynch.git"
+pip install "ch-asyncio[compression]"
 ```
 
-The import name remains unchanged:
+To install the latest unreleased `main` branch from GitHub:
+
+```shell
+pip install "ch-asyncio @ git+https://github.com/Leechael/asynch.git"
+```
+
+The Python import name remains `asynch` for drop-in compatibility:
 
 ```python
 from asynch import Connection
 ```
 
-If you install `asynch` from PyPI without a Git URL, you may get the original
-upstream package instead of this maintained fork.
+> **Note:** Do not install both upstream `asynch` and `ch-asyncio` in the same
+> Python environment, as both provide the `asynch` top-level module.
 
 ## Quick Start
 
@@ -329,10 +336,10 @@ This is ClickHouse server behavior, not Python asyncio behavior.
 
 ## Development
 
-Install dependencies with Poetry:
+This fork is managed with [PDM](https://pdm-project.org/). Install dependencies:
 
 ```shell
-poetry install --extras compression --no-root --with lint,test
+make deps
 ```
 
 Run the CI checks locally:
