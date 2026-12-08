@@ -498,6 +498,7 @@ class Connection:
         self.tcp_keepalive = tcp_keepalive
         self.disable_reconnect = disable_reconnect
         self._lock = asyncio.Lock()
+        self._connect_attempt: Optional[asyncio.Task] = None
         # Event loop this connection's streams belong to. Set on connect,
         # cleared on reset; force_connect uses it to detect cross-loop reuse.
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -748,7 +749,9 @@ class Connection:
         elif packet_type == ServerPacket.EXCEPTION:
             raise await self.read_exception()
         else:
-            await self.disconnect()
+            # Managed handshakes abort without waiting for an invalid peer to close.
+            if self._connect_attempt is not asyncio.current_task():
+                await self.disconnect()
             message = self.unexpected_packet_message("Hello or Exception", packet_type)
             raise UnexpectedPacketFromServerError(message)
 
@@ -1348,8 +1351,8 @@ class Connection:
             self._metrics_query_sent_at = perf_counter()
 
     async def _init_connection(self, host: str, port: int):
+        attempt = self._connect_attempt
         self.host, self.port = host, port
-        self._loop = asyncio.get_running_loop()
         ssl_context = self._get_ssl_context()
         server_hostname = self.server_hostname or host if ssl_context else None
         reader, writer = await asyncio.open_connection(
@@ -1358,7 +1361,14 @@ class Connection:
             ssl=ssl_context,
             server_hostname=server_hostname,
         )
-        self.writer = BufferedWriter(writer, self.buffer_size, timeout=self.send_receive_timeout)
+        buffered_writer = BufferedWriter(
+            writer, self.buffer_size, timeout=self.send_receive_timeout
+        )
+        if self._connect_attempt is not attempt:
+            self._abort_transport(buffered_writer)
+            raise asyncio.CancelledError
+        self.writer = buffered_writer
+        self._loop = asyncio.get_running_loop()
         sock = writer.get_extra_info("socket")
         if sock is not None:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1373,11 +1383,14 @@ class Connection:
         self.block_reader_raw = BlockReader(self.reader, self.writer, self.context)
         self.block_writer = self.get_block_writer()
 
-        self.connected = True
         await self.send_hello()
+        if self._connect_attempt is not attempt:
+            raise asyncio.CancelledError
         await self.receive_hello()
         if self.server_info.used_revision >= constants.DBMS_MIN_PROTOCOL_VERSION_WITH_ADDENDUM:
             await self.send_addendum()
+        if attempt is None:
+            self.connected = True
 
     def reset_state(self):
         self.writer = None
@@ -1390,6 +1403,7 @@ class Connection:
 
         self.client_trace_context = None
         self.server_info = None
+        self.context.server_info = None
 
         self._cancel_target = None
         self.is_query_executing = False
@@ -1406,12 +1420,19 @@ class Connection:
             logger.debug("Could not abort socket", exc_info=exc)
 
     def terminate(self):
+        attempt = self._connect_attempt
+        self._connect_attempt = None
         try:
             self._abort_transport(self.writer)
+            if attempt is not None:
+                attempt.cancel()
         finally:
             self.reset_state()
 
     async def disconnect(self, timeout: Optional[float] = None):
+        if self._connect_attempt is not None:
+            self.terminate()
+            return
         if self.writer is None:
             if self.connected:
                 self.reset_state()
@@ -1436,6 +1457,45 @@ class Connection:
         else:
             self.reset_state()
 
+    async def _connect_with_timeout(self, host: str, port: int):
+        if self.connect_timeout is not None and self.connect_timeout <= 0:
+            self.terminate()
+            raise asyncio.TimeoutError
+
+        async def handshake():
+            # An eager task factory can run the handshake before create_task returns.
+            self._connect_attempt = asyncio.current_task()
+            return await self._init_connection(host, port)
+
+        attempt = self._connect_attempt = asyncio.create_task(handshake())
+        try:
+            # Unlike wait_for() on Python 3.9/3.10, wait() cannot swallow cancellation
+            # of this caller if the handshake also finishes in the same loop turn.
+            done, _ = await asyncio.wait((attempt,), timeout=self.connect_timeout)
+            if self._connect_attempt is not attempt:
+                raise asyncio.CancelledError
+            if not done:
+                raise asyncio.TimeoutError
+            result = attempt.result()
+        except BaseException:
+            if self._connect_attempt is attempt:
+                self.terminate()
+            if not attempt.done():
+                await asyncio.gather(attempt, return_exceptions=True)
+            elif not attempt.cancelled():
+                attempt.exception()
+            raise
+        self._connect_attempt = None
+        self.connected = True
+        return result
+
+    async def ensure_connected(self):
+        """Open a connection without racing query setup or replacing a ready session."""
+        self._refresh_lock_for_running_loop()
+        async with self._lock:
+            if not self.connected:
+                await self.connect()
+
     async def connect(self):
         if self.connected:
             await self.disconnect()
@@ -1444,19 +1504,10 @@ class Connection:
         for host, port in self.hosts:
             logger.debug("Connecting to %s:%s", host, port)
             try:
-                return await asyncio.wait_for(
-                    self._init_connection(host, port), timeout=self.connect_timeout
-                )
-            except asyncio.CancelledError:
-                self.terminate()
-                raise
+                return await self._connect_with_timeout(host, port)
             except (asyncio.TimeoutError, SocketTimeoutError, OSError, ConnectionError) as e:
                 err = e
-                self.terminate()
                 logger.warning("Failed to connect to %s:%s", host, port, exc_info=True)
-            except (Exception, KeyboardInterrupt):
-                self.terminate()
-                raise
         if err is not None:
             if isinstance(err, SocketTimeoutError):
                 raise err
@@ -1691,24 +1742,34 @@ class Connection:
             if self.is_query_executing:
                 raise PartiallyConsumedQueryError()
 
-            self.make_query_settings(settings)
+            writer = self.writer
+            try:
+                self.make_query_settings(settings)
 
-            if not self.connected:
-                await self.connect()
+                if not self.connected:
+                    await self.connect()
 
-            elif not self._on_running_loop():
-                if self.disable_reconnect:
-                    raise NetworkError(
-                        "Connection is bound to a different event loop, reconnect is disabled."
-                    )
-                logger.info("Connection belongs to a closed event loop, reconnecting.")
-                await self.connect()
+                elif not self._on_running_loop():
+                    if self.disable_reconnect:
+                        raise NetworkError(
+                            "Connection is bound to a different event loop, reconnect is disabled."
+                        )
+                    logger.info("Connection belongs to a closed event loop, reconnecting.")
+                    await self.connect()
 
-            elif not await self.ping():
-                if self.disable_reconnect:
-                    raise NetworkError("Connection was closed, reconnect is disabled.")
-                logger.info("Connection was closed, reconnecting.")
-                await self.connect()
+                elif not await self.ping():
+                    if self.disable_reconnect:
+                        raise NetworkError("Connection was closed, reconnect is disabled.")
+                    logger.info("Connection was closed, reconnecting.")
+                    await self.connect()
+            except (asyncio.CancelledError, SocketTimeoutError):
+                if writer is not None and self.writer is writer:
+                    self.terminate()
+                raise
+            except (Exception, KeyboardInterrupt):
+                if writer is not None and self.writer is writer:
+                    await self.disconnect()
+                raise
 
             # The server announces a session timezone for the statement it
             # applies to and never withdraws it, so the announcement cannot be

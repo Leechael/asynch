@@ -7,10 +7,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from asynch.connection import Connection
 from asynch.errors import (
     ChecksumDoesntMatchError,
     DataError,
     ErrorCode,
+    NetworkError,
     OperationalError,
     PartiallyConsumedQueryError,
     ServerException,
@@ -79,6 +81,27 @@ async def _exception_body(code, message, nested=b""):
 async def _exception_packet(code=ErrorCode.UNKNOWN_DATABASE, nested=b""):
     body = await _exception_body(code, "query rejected", nested)
     return bytes([ServerPacket.EXCEPTION]) + body
+
+
+async def _hello_packet(revision=54458):
+    writer = BufferedWriter()
+    await writer.write_varint(ServerPacket.HELLO)
+    await writer.write_str("ClickHouse")
+    await writer.write_varint(24)
+    await writer.write_varint(3)
+    await writer.write_varint(revision)
+    await writer.write_str("UTC")
+    await writer.write_str("server")
+    await writer.write_varint(1)
+    return bytes(writer.buffer)
+
+
+def _assert_handshake_cleared(conn):
+    assert conn.connected is False and not conn.is_query_executing
+    assert conn.reader is conn.writer is None
+    assert conn.block_reader is conn.block_reader_raw is conn.block_writer is None
+    assert conn.server_info is conn.context.server_info is None
+    assert conn._loop is None
 
 
 async def _data_packet(conn, rows):
@@ -546,12 +569,13 @@ async def test_native_insert_server_error_still_disconnects(after_sample):
     stream.close.assert_called_once()
 
 
-@pytest.mark.parametrize("failure", ["server_error", "bad_packet", "eof"])
+@pytest.mark.parametrize("failure", ["server_error", "bad_packet", "truncated"])
 async def test_direct_connect_disconnects_on_handshake_failure(monkeypatch, failure):
-    conn = ProtoConnection()
+    conn = ProtoConnection(alt_hosts="backup")
     source = asyncio.StreamReader()
     stream = _wire_stream()
-    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(source, stream)))
+    open_connection = AsyncMock(return_value=(source, stream))
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
     if failure == "server_error":
         source.feed_data(await _exception_packet(ErrorCode.WRONG_PASSWORD))
         expected = ServerException
@@ -559,18 +583,354 @@ async def test_direct_connect_disconnects_on_handshake_failure(monkeypatch, fail
         source.feed_data(bytes([ServerPacket.PONG]))
         expected = UnexpectedPacketFromServerError
     else:
+        source.feed_data((await _hello_packet())[:-1])
         source.feed_eof()
         expected = OperationalError
 
-    with pytest.raises(expected):
+    with pytest.raises(expected) as exc_info:
         await conn.connect()
 
-    assert not conn.connected and not conn.is_query_executing
-    if failure == "bad_packet":
-        stream.close.assert_called_once()
+    if failure == "server_error":
+        assert exc_info.value.code == ErrorCode.WRONG_PASSWORD
+    open_connection.assert_awaited_once()
+    _assert_handshake_cleared(conn)
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "client_revision,server_revision", [(54458, 54457), (54457, 54458), (54458, 54458)]
+)
+async def test_connect_waits_for_complete_hello_and_negotiated_addendum(
+    monkeypatch, client_revision, server_revision
+):
+    conn = Connection(client_revision=client_revision, settings={"quota_key": "quota"})
+    source = asyncio.StreamReader()
+    stream = _wire_stream()
+    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(source, stream)))
+    hello_sent = asyncio.Event()
+    addendum_started = asyncio.Event()
+    finish_addendum = asyncio.Event()
+
+    async def drain():
+        if not hello_sent.is_set():
+            hello_sent.set()
+        else:
+            addendum_started.set()
+            await finish_addendum.wait()
+
+    stream.drain.side_effect = drain
+    hello = await _hello_packet(server_revision)
+    source.feed_data(hello[:-1])
+    connecting = asyncio.create_task(conn.connect())
+    try:
+        await asyncio.wait_for(hello_sent.wait(), timeout=1)
+        assert not conn.connected and not conn.opened
+        assert conn._connection.server_info is None
+        assert stream.write.call_args.args[0][0] == ClientPacket.HELLO
+        assert not connecting.done()
+        source.feed_data(hello[-1:])
+        needs_addendum = min(client_revision, server_revision) == 54458
+        if needs_addendum:
+            await asyncio.wait_for(addendum_started.wait(), timeout=1)
+            assert stream.write.call_args.args[0] == b"\x05quota"
+            assert not conn.connected and not conn.opened
+            assert not connecting.done()
+            finish_addendum.set()
+        await asyncio.wait_for(connecting, timeout=1)
+        assert conn.connected and conn.opened
+        assert stream.write.call_count == 1 + needs_addendum
+    finally:
+        connecting.cancel()
+        await asyncio.gather(connecting, return_exceptions=True)
+        conn.terminate()
+
+
+async def test_addendum_write_failure_clears_negotiated_server_info(monkeypatch):
+    conn = ProtoConnection()
+    source = asyncio.StreamReader()
+    source.feed_data(await _hello_packet())
+    stream = _wire_stream()
+    failure = ConnectionResetError("addendum write failed")
+    stream.drain.side_effect = [None, failure]
+    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(source, stream)))
+
+    with pytest.raises(NetworkError, match="addendum write failed") as exc_info:
+        await conn.connect()
+
+    assert exc_info.value.__cause__ is failure
+    _assert_handshake_cleared(conn)
+    stream.transport.abort.assert_called_once()
+    stream.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.parametrize("with_backup", [False, True])
+@pytest.mark.parametrize("stall_at", ["hello", "addendum"])
+async def test_connect_timeout_covers_handshake_and_allows_failover(
+    monkeypatch, with_backup, stall_at
+):
+    conn = ProtoConnection(alt_hosts="backup:9001" if with_backup else None, connect_timeout=0.02)
+    primary_source = asyncio.StreamReader()
+    backup_source = asyncio.StreamReader()
+    hello = await _hello_packet()
+    primary_source.feed_data(hello[:-1] if stall_at == "hello" else hello)
+    backup_source.feed_data(hello)
+    primary, backup = _wire_stream(), _wire_stream()
+
+    if stall_at == "addendum":
+
+        async def drain():
+            if primary.drain.await_count == 2:
+                await asyncio.Event().wait()
+
+        primary.drain.side_effect = drain
+
+    async def open_connection(host, port, **kwargs):
+        if host == "backup":
+            primary.transport.abort.assert_called_once()
+            _assert_handshake_cleared(conn)
+            return backup_source, backup
+        return primary_source, primary
+
+    sockets = AsyncMock(side_effect=open_connection)
+    monkeypatch.setattr(asyncio, "open_connection", sockets)
+    if with_backup:
+        await conn.connect()
+        assert conn.connected and conn.writer.writer is backup
+        assert [call.args for call in sockets.await_args_list] == [
+            (constants.DEFAULT_HOST, 9000),
+            ("backup", 9001),
+        ]
+        backup.transport.abort.assert_not_called()
+        conn.terminate()
     else:
-        stream.transport.abort.assert_called_once()
-        stream.wait_closed.assert_not_awaited()
+        with pytest.raises(SocketTimeoutError) as exc_info:
+            await conn.connect()
+        assert isinstance(exc_info.value.__cause__, asyncio.TimeoutError)
+        _assert_handshake_cleared(conn)
+    primary.transport.abort.assert_called_once()
+    primary.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stop", ["cancel", "disconnect", "terminate"])
+async def test_interrupt_addendum_clears_state_and_connection_can_be_reused(monkeypatch, stop):
+    conn = Connection()
+    proto = conn._connection
+    source = asyncio.StreamReader()
+    replacement_source = asyncio.StreamReader()
+    hello = await _hello_packet()
+    source.feed_data(hello)
+    replacement_source.feed_data(hello)
+    initial, replacement = _wire_stream(), _wire_stream()
+    sockets = AsyncMock(side_effect=[(source, initial), (replacement_source, replacement)])
+    monkeypatch.setattr(asyncio, "open_connection", sockets)
+    addendum_started = asyncio.Event()
+    finish_addendum = asyncio.Event()
+
+    async def drain():
+        if initial.drain.await_count == 2:
+            addendum_started.set()
+            await finish_addendum.wait()
+
+    initial.drain.side_effect = drain
+    connecting = asyncio.create_task(conn.connect())
+    try:
+        await asyncio.wait_for(addendum_started.wait(), timeout=1)
+        if stop == "cancel":
+            connecting.cancel("cancelled by caller")
+        elif stop == "disconnect":
+            await conn.close()
+        else:
+            conn.terminate()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(connecting, timeout=1)
+        _assert_handshake_cleared(proto)
+        assert not conn.opened
+        initial.transport.abort.assert_called_once()
+        initial.wait_closed.assert_not_awaited()
+        await conn.connect()
+        assert conn.opened and not conn.closed
+        assert proto.writer.writer is replacement
+        replacement.transport.abort.assert_not_called()
+    finally:
+        finish_addendum.set()
+        connecting.cancel()
+        await asyncio.gather(connecting, return_exceptions=True)
+        conn.terminate()
+
+
+@pytest.mark.skipif(not hasattr(asyncio, "eager_task_factory"), reason="requires Python 3.12+")
+async def test_connect_with_eager_tasks_can_wait_for_socket(monkeypatch):
+    conn = ProtoConnection()
+    source = asyncio.StreamReader()
+    source.feed_data(await _hello_packet())
+    stream = _wire_stream()
+
+    async def open_connection(*args, **kwargs):
+        await asyncio.sleep(0)
+        return source, stream
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    loop = asyncio.get_running_loop()
+    original = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        await conn.connect()
+        assert conn.connected and conn.writer.writer is stream
+    finally:
+        loop.set_task_factory(original)
+        conn.terminate()
+
+
+async def test_disconnect_while_opening_aborts_late_socket_without_touching_replacement(
+    monkeypatch,
+):
+    conn = Connection()
+    proto = conn._connection
+    source = asyncio.StreamReader()
+    source.feed_data(await _hello_packet())
+    initial, replacement = _wire_stream(), _wire_stream()
+    opening = asyncio.Event()
+    finish_open = asyncio.Event()
+
+    async def open_connection(*args, **kwargs):
+        if sockets.await_count == 1:
+            opening.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Model a socket that arrives as the outstanding open is interrupted.
+                await finish_open.wait()
+                return asyncio.StreamReader(), initial
+        return source, replacement
+
+    sockets = AsyncMock(side_effect=open_connection)
+    monkeypatch.setattr(asyncio, "open_connection", sockets)
+    first = asyncio.create_task(conn.connect())
+    second = None
+    try:
+        await asyncio.wait_for(opening.wait(), timeout=1)
+        await conn.close()
+        _assert_handshake_cleared(proto)
+        second = asyncio.create_task(conn.connect())
+        finish_open.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, timeout=1)
+        await asyncio.wait_for(second, timeout=1)
+        initial.transport.abort.assert_called_once()
+        initial.write.assert_not_called()
+        assert conn.opened and not conn.closed and proto.writer.writer is replacement
+        replacement.transport.abort.assert_not_called()
+    finally:
+        finish_open.set()
+        tasks = [task for task in (first, second) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        conn.terminate()
+
+
+async def test_connect_preserves_cancellation_when_handshake_finishes_in_same_turn(monkeypatch):
+    conn = Connection()
+    proto = conn._connection
+    stream = _wire_stream()
+    source = asyncio.StreamReader()
+    hello = await _hello_packet(54457)
+    source.feed_data(hello)
+    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(source, stream)))
+    receive_hello = proto.receive_hello
+
+    async def finish_handshake():
+        await receive_hello()
+        connecting.cancel("cancelled as Hello finished")
+
+    async def connect_and_check_cancellation():
+        with pytest.raises(asyncio.CancelledError, match="cancelled as Hello finished"):
+            await conn.connect()
+
+    proto.receive_hello = finish_handshake
+    connecting = asyncio.create_task(connect_and_check_cancellation())
+    await connecting
+
+    assert not conn.opened
+    _assert_handshake_cleared(proto)
+    stream.transport.abort.assert_called_once()
+
+
+@pytest.mark.parametrize("explicit_first", [False, True])
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+async def test_explicit_connect_and_query_share_one_ready_handshake(
+    monkeypatch, explicit_first, cancel_waiter
+):
+    conn = Connection(settings={"quota_key": "connection-quota"})
+    proto = conn._connection
+    hello = await _hello_packet()
+    source = asyncio.StreamReader()
+    source.feed_data(hello[:-1])
+    stream = _wire_stream()
+    sockets = AsyncMock(return_value=(source, stream))
+    monkeypatch.setattr(asyncio, "open_connection", sockets)
+    reading_hello = asyncio.Event()
+    waiting = asyncio.Event()
+    read = source.read
+
+    async def observe_hello_read(size):
+        reading_hello.set()
+        return await read(size)
+
+    source.read = observe_hello_read
+
+    async def query():
+        assert await proto.execute("SELECT 1", settings={"quota_key": "query-quota"}) == []
+
+    owner, other = (conn.connect, query) if explicit_first else (query, conn.connect)
+
+    async def wait_for_connection():
+        waiting.set()
+        return await other()
+
+    initiating = asyncio.create_task(owner())
+    waiter = None
+    try:
+        await asyncio.wait_for(reading_hello.wait(), timeout=1)
+        waiter = asyncio.create_task(wait_for_connection())
+        await asyncio.wait_for(waiting.wait(), timeout=1)
+        assert not waiter.done()
+        sockets.assert_awaited_once()
+        assert stream.write.call_count == 1  # Only the client Hello, no query or probe.
+        if cancel_waiter:
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            stream.transport.abort.assert_not_called()
+        source.feed_data(hello[-1:])
+        runs_query = not explicit_first or not cancel_waiter
+        if runs_query:
+            if explicit_first:
+                source.feed_data(bytes([ServerPacket.PONG]))
+            source.feed_data(bytes([ServerPacket.END_OF_STREAM]))
+        await asyncio.wait_for(initiating, timeout=1)
+        if not cancel_waiter:
+            await asyncio.wait_for(waiter, timeout=1)
+        assert conn.connected and proto.writer.writer is stream
+        assert not proto.is_query_executing
+        stream.transport.abort.assert_not_called()
+        sockets.assert_awaited_once()
+        writes = [call.args[0] for call in stream.write.call_args_list]
+        assert writes[1] == (b"\x10connection-quota" if explicit_first else b"\x0bquery-quota")
+        if not runs_query:
+            assert len(writes) == 2
+        elif explicit_first:
+            assert writes[2] == bytes([ClientPacket.PING])
+            assert writes[3][0] == ClientPacket.QUERY
+        else:
+            assert writes[2][0] == ClientPacket.QUERY
+    finally:
+        tasks = [task for task in (initiating, waiter) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        conn.terminate()
 
 
 async def test_force_connect_probes_before_starting_query():

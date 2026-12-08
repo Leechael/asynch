@@ -47,8 +47,8 @@ class ExecuteContext:
         self._connection = connection
 
     async def __aenter__(self):
+        await self._connection.force_connect(self._settings)
         try:
-            await self._connection.force_connect(self._settings)
             client_timings = ClientTimings() if self._connection.metrics_enabled else None
             self._connection.last_query = QueryInfo(
                 self._connection.reader,

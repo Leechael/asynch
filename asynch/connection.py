@@ -197,7 +197,7 @@ class Connection:
     async def connect(self) -> None:
         if self.connected:
             return
-        await self._connection.connect()
+        await self._connection.ensure_connected()
         self._opened = True
         if self._closed:
             self._closed = False
