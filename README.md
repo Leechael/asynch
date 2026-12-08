@@ -1,57 +1,39 @@
-# ch-asyncio (`asynch`)
+# ch-asyncio
 
 [![PyPI](https://img.shields.io/pypi/v/ch-asyncio)](https://pypi.org/project/ch-asyncio/)
-![license](https://img.shields.io/github/license/Leechael/asynch)
-![ci](https://github.com/Leechael/asynch/actions/workflows/ci.yml/badge.svg)
+[![Python](https://img.shields.io/pypi/pyversions/ch-asyncio)](https://pypi.org/project/ch-asyncio/)
+![License](https://img.shields.io/github/license/Leechael/asynch)
+![CI](https://github.com/Leechael/asynch/actions/workflows/ci.yml/badge.svg)
 
-`ch-asyncio` is a maintained fork of `asynch` by **Leechael**: an asyncio
-ClickHouse driver that speaks the native TCP protocol. It is published on PyPI
-as **`ch-asyncio`** while keeping the `asynch` Python import name for drop-in
-compatibility.
+An asyncio ClickHouse driver for Python speaking the native TCP protocol.
 
-The upstream project at `long2ice/asynch` has been quiet for a while. This fork
-is used as the default GitHub branch because it carries protocol, DB-API, type
-system, and test-suite updates needed by modern ClickHouse and downstream async
-SQLAlchemy integrations.
+`ch-asyncio` is an actively maintained continuation of `asynch` (originally
+`long2ice/asynch`), published on PyPI as **`ch-asyncio`** while keeping the
+`asynch` Python import package for drop-in compatibility. It pairs with
+[`ch-sqla`](https://github.com/Leechael/clickhouse-sqlalchemy) for async
+SQLAlchemy 2.0 (`clickhouse+asynch://`).
 
-## Why This Fork
+## Highlights
 
-The original project already provided a useful async native driver. This fork
-continues that work with a practical compatibility goal:
-
-- Keep the native TCP driver usable with recent ClickHouse protocol revisions.
-- Preserve the existing async API and package name where possible.
-- Align the DB-API surface with the parts of PEP 249 that are independent of
-  sync vs async execution.
-- Keep behavior close to `clickhouse-driver` and compatible with
-  `ch-sqla` (`clickhouse-sqlalchemy` fork) async adapter work.
-- Test against both older CI ClickHouse images and newer real ClickHouse
-  instances.
-
-## What Changed From Upstream
-
-This branch contains substantial changes compared with the original project:
-
-- The default native protocol revision is `54497`. This includes newer
-  handshake and query fields, profile/progress packets, compressed logs and
-  profile events, parallel replica fields, out-of-order aggregation buckets,
-  String size streams, and `INSERT … RETURNING` uploads.
-- Query parameter handling now covers both local substitution and ClickHouse
-  server-side parameters when the server revision supports them.
-- Date and DateTime escaping has been tightened, including DateTime64
-  fractional precision preservation.
-- The DB-API compatibility surface now exposes `apilevel`, `threadsafety`,
-  `paramstyle`, exception hierarchy, type constructors, type objects,
-  `description`, `rowcount`, and no-result-set fetch behavior.
-- ClickHouse type coverage has been expanded for newer or less common families
-  such as `BFloat16`, `Time`, `Time64`, `DateTime32`, `QBit`, `JSON`,
+- **Modern ClickHouse native protocol (revision `54497`)**: supports newer
+  handshake and query fields, `Replicated` and `Nullable(Sparse)` columns,
+  `String` size streams (26.8 LTS / `54492`), `INSERT … RETURNING` separate
+  uploads (26.11 / `54495+`), compressed logs/profile events, parallel replica
+  fields, and out-of-order aggregation buckets.
+- **Broad ClickHouse type coverage**: `BFloat16`, `Time`, `Time64`,
+  `DateTime32`, `DateTime64` (preserving fractional precision), `QBit`, `JSON`,
   `Dynamic`, `Variant`, `Geometry`, `AggregateFunction`,
-  `SimpleAggregateFunction`, newer interval families, aliases, and conversion
-  edge cases.
-- Pooling, reconnection, insert-drain behavior, profile events, compressed
-  reads, and real-world operator/substitution cases have broader tests.
-- The test suite has been updated for Python 3.9 through 3.14, recent
-  dependency versions, and ClickHouse server capability differences.
+  `SimpleAggregateFunction`, newer interval families, and type aliases.
+- **Flexible query parameters**: local `pyformat` substitution and ClickHouse
+  server-side parameters (`server_side_params=True`), plus precision-preserving
+  aware `datetime` literals and opt-in `datetime_as_utc`.
+- **PEP 249 (DB-API 2.0) aligned surface**: `apilevel`, `threadsafety`,
+  `paramstyle`, standard exception hierarchy, type constructors, `description`,
+  `rowcount`, and proper no-result-set fetch errors.
+- **Production-ready connection lifecycle**: connection pooling, transparent
+  cross-event-loop reconnection, query cancellation, and LZ4/Zstd compression.
+- **Python 3.9 – 3.14** support, tested against both LTS and latest ClickHouse
+  releases.
 
 ## Installation
 
@@ -61,7 +43,7 @@ Install from PyPI:
 pip install ch-asyncio
 ```
 
-With optional cityhash support for ClickHouse compression:
+With optional CityHash support for ClickHouse block compression:
 
 ```shell
 pip install "ch-asyncio[compression]"
@@ -73,14 +55,22 @@ To install the latest unreleased `main` branch from GitHub:
 pip install "ch-asyncio @ git+https://github.com/Leechael/asynch.git"
 ```
 
-The Python import name remains `asynch` for drop-in compatibility:
+### Migrating from upstream `asynch`
+
+`ch-asyncio` keeps the `asynch` Python module name so existing imports work
+without code changes:
+
+```shell
+pip uninstall asynch
+pip install ch-asyncio
+```
 
 ```python
 from asynch import Connection
 ```
 
-> **Note:** Do not install both upstream `asynch` and `ch-asyncio` in the same
-> Python environment, as both provide the `asynch` top-level module.
+> **Important:** Do not install both upstream `asynch` and `ch-asyncio` in the
+> same Python environment, as both provide the top-level `asynch` package.
 
 ## Quick Start
 
@@ -170,11 +160,10 @@ Pass `[]` for an empty upload; do not combine a row batch with inline data or
 an `INSERT SELECT` that does not read `input()`. With `input()`, end the query
 with `FORMAT Native` and pass the rows separately; inline text is not supported
 on this path. `INSERT RETURNING FROM INFILE` is not supported. For separate
-uploads, the cursor buffers the returned rows
-even when result streaming is enabled; this does not change streaming for the
-next query. Plain inserts still report the uploaded row count. Inline and
-server-side `INSERT SELECT … RETURNING` use the ordinary result path on
-servers that support the SQL.
+uploads, the cursor buffers the returned rows even when result streaming is
+enabled; this does not change streaming for the next query. Plain inserts still
+report the uploaded row count. Inline and server-side `INSERT SELECT … RETURNING`
+use the ordinary result path on servers that support the SQL.
 
 Native `AggregateFunction` state support remains limited to `count`, `sum`,
 and `avg`; versioned states such as `uniq` are not decoded.
@@ -192,11 +181,11 @@ async with conn.cursor() as cursor:
 Call `await cursor.cancel()` from another task on the same event loop to request
 cancellation of that cursor's query. `await conn.cancel()` targets whichever query
 is active on the connection when the call runs. Both return `True` if they sent a
-CANCEL packet and `False` if no query is ready for cancellation or a CANCEL has
-already been sent.
+`CANCEL` packet and `False` if no query is ready for cancellation or a `CANCEL`
+has already been sent.
 
 Cancellation is available while reading results, not while sending the query or
-external tables. For an INSERT with client-supplied rows, it is available only
+external tables. For an `INSERT` with client-supplied rows, it is available only
 while awaiting completion after the upload. A sent request does not guarantee
 that the server stopped the query or rolled back any writes.
 
@@ -234,25 +223,24 @@ use local `pyformat` substitution.
 
 An **aware** `datetime` is sent as the instant it denotes,
 `fromUnixTimestamp64Micro(...)`, unless the statement carries its rows as a
-payload, as `VALUES` and `FORMAT` do. A filter then
-compares at full precision instead of silently widening to the column's
-resolution, and neither a column carrying its own timezone nor a daylight
-saving fall-back hour can shift the value or make two instants look alike. A naive
-value keeps the plain string: its zone belongs to the target column, and only
-the server can resolve that.
+payload, as `VALUES` and `FORMAT` do. A filter then compares at full precision
+instead of silently widening to the column's resolution, and neither a column
+carrying its own timezone nor a daylight saving fall-back hour can shift the
+value or make two instants look alike. A naive value keeps the plain string:
+its zone belongs to the target column, and only the server can resolve that.
 
 Turn the spelling off with `typed_datetime_literals=False` or
 `ASYNCH_TYPED_DATETIME_LITERALS=off`. Whether a `VALUES` section accepts a
 sub-second value at all is governed by the server's own
 `date_time_input_format`, which this driver never overrides. See
 [docs/datetime-parameters.md](docs/datetime-parameters.md) for the full picture,
-including the `Code: 6` and `Code: 53` errors and their remedies.
+including `Code: 6` and `Code: 53` errors and their remedies.
 
 ## DB-API Compatibility
 
-This is still an async driver, so `execute()`, `fetchone()`, `fetchall()`,
-`commit()`, and similar operations are awaited. The fork nevertheless aligns
-with PEP 249 where the concepts do not depend on sync execution:
+This is an async driver, so `execute()`, `fetchone()`, `fetchall()`, `commit()`,
+and similar operations are awaited. Where concepts do not depend on sync
+execution, `ch-asyncio` aligns with PEP 249:
 
 - `asynch.apilevel == "2.0"`
 - `asynch.threadsafety == 1`
@@ -264,9 +252,8 @@ with PEP 249 where the concepts do not depend on sync execution:
 - Cursor `rowcount` is maintained for selects, inserts, and no-result cases.
 - Fetching from a cursor without a result set raises `ProgrammingError`.
 
-ClickHouse is not a transactional database in the usual DB-API sense. In this
-fork, `commit()` is a no-op for compatibility and `rollback()` raises
-`NotSupportedError`.
+ClickHouse is not a transactional database in the usual DB-API sense: `commit()`
+is a no-op for compatibility and `rollback()` raises `NotSupportedError`.
 
 ## Pooling
 
@@ -296,11 +283,7 @@ finally:
 
 ## ClickHouse Server Notes
 
-ClickHouse features vary by server version and by feature flags. This fork tries
-to negotiate protocol features and skip unsupported behavior in tests, but your
-application should still account for server capability differences.
-
-Examples:
+ClickHouse features vary by server version and feature flags:
 
 - `server_side_params` requires newer protocol support.
 - `JSON`, `Dynamic`, `Variant`, `QBit`, and some interval/type aliases depend on
@@ -308,10 +291,10 @@ Examples:
 - Some servers expose a type family but still reject it in table columns.
 - OpenTelemetry server log formatting differs across ClickHouse versions.
 
-### Async Inserts And Read-After-Write
+### Async Inserts and Read-After-Write
 
-`asynch` uses ClickHouse's native protocol. Insert visibility is controlled by
-the ClickHouse server settings.
+`ch-asyncio` uses ClickHouse's native protocol, where insert visibility is
+controlled by ClickHouse server settings.
 
 If the server has `async_insert=1` and `wait_for_async_insert=0`, an `INSERT`
 may return after ClickHouse accepts data into the async insert buffer, before
@@ -324,7 +307,7 @@ async with conn.cursor() as cursor:
     rows = await cursor.fetchall()
 ```
 
-For read-after-write behavior, enable `wait_for_async_insert`:
+For read-after-write visibility, enable `wait_for_async_insert`:
 
 ```python
 async with conn.cursor() as cursor:
@@ -332,17 +315,24 @@ async with conn.cursor() as cursor:
     await cursor.execute("INSERT INTO test.events (id) VALUES", [(1,)])
 ```
 
-This is ClickHouse server behavior, not Python asyncio behavior.
+## Documentation
+
+- [Protocol Revision Ledger](docs/protocol-revision-ledger.md) — supported ClickHouse versions and wire protocol revisions
+- [ClickHouse Type Support](docs/clickhouse-type-support.md) — supported ClickHouse data types and Python mappings
+- [DateTime Parameters](docs/datetime-parameters.md) — timezone-aware/naive parameter encoding and `datetime_as_utc`
+- [Metrics](docs/metrics.md) — client-side observability hooks
+- [Operator Comparison](docs/clickhouse-driver-operator-comparison.md) — behavior comparison with `clickhouse-driver`
 
 ## Development
 
-This fork is managed with [PDM](https://pdm-project.org/). Install dependencies:
+This project is managed with [PDM](https://pdm-project.org/). Install
+development dependencies:
 
 ```shell
 make deps
 ```
 
-Run the CI checks locally:
+Run formatting, linting, and tests:
 
 ```shell
 make ci
@@ -351,25 +341,24 @@ make ci
 To test against a specific ClickHouse instance:
 
 ```shell
-CLICKHOUSE_DSN="clickhouse://default:@192.168.50.4:9000/default" make ci
+CLICKHOUSE_DSN="clickhouse://default:@127.0.0.1:9000/default" make ci
 ```
 
-Formatting and linting:
+Formatting and linting only:
 
 ```shell
 make check
 make lint
 ```
 
-There are also manual memory-watch tools under `benchmark/` for long-running
-connection/query stress checks.
+Manual memory-watch benchmarks are also available under `benchmark/` for
+long-running connection and query stress checks.
 
-## Maintainer
+## Maintainer & Credits
 
-This maintained fork is authored and maintained by **Leechael**.
+Maintained by **Leechael**.
 
-The original project was created by `long2ice` and reused ideas and behavior
-from `clickhouse-driver`.
+Originally created by `long2ice` and inspired by `clickhouse-driver`.
 
 ## License
 
