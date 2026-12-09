@@ -2,8 +2,8 @@
 
 [![PyPI](https://img.shields.io/pypi/v/ch-asyncio)](https://pypi.org/project/ch-asyncio/)
 [![Python](https://img.shields.io/pypi/pyversions/ch-asyncio)](https://pypi.org/project/ch-asyncio/)
-![License](https://img.shields.io/github/license/Leechael/asynch)
-![CI](https://github.com/Leechael/asynch/actions/workflows/ci.yml/badge.svg)
+![License](https://img.shields.io/github/license/Leechael/ch-asyncio)
+![CI](https://github.com/Leechael/ch-asyncio/actions/workflows/ci.yml/badge.svg)
 
 An asyncio ClickHouse driver for Python speaking the native TCP protocol.
 
@@ -52,7 +52,7 @@ pip install "ch-asyncio[compression]"
 To install the latest unreleased `main` branch from GitHub:
 
 ```shell
-pip install "ch-asyncio @ git+https://github.com/Leechael/asynch.git"
+pip install "ch-asyncio @ git+https://github.com/Leechael/ch-asyncio.git"
 ```
 
 ### Migrating from upstream `asynch`

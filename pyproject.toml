@@ -4,7 +4,7 @@ build-backend = "pdm.backend"
 
 [project]
 name = "ch-asyncio"
-version = "0.4.0"
+version = "0.5.0"
 description = "An asyncio driver for ClickHouse with native TCP support"
 authors = [
     {name = "long2ice",email = "long2ice@gmail.com"},
@@ -43,9 +43,9 @@ dependencies = [
 compression = ["clickhouse-cityhash>=1.0.2.5,<2.0.0.0"]
 
 [project.urls]
-Homepage = "https://github.com/Leechael/asynch"
-Repository = "https://github.com/Leechael/asynch"
-Changelog = "https://github.com/Leechael/asynch/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/Leechael/ch-asyncio"
+Repository = "https://github.com/Leechael/ch-asyncio"
+Changelog = "https://github.com/Leechael/ch-asyncio/blob/main/CHANGELOG.md"
 Upstream = "https://github.com/long2ice/asynch"
 
 [tool.pdm]

@@ -1,12 +1,25 @@
 # ChangeLog
 
-## Unreleased
+## 0.5
 
-- Advance the default ClickHouse native protocol revision to `54497`.
+### 0.5.0
+
+- First PyPI release under the distribution name `ch-asyncio`. Existing Python
+  imports still use `asynch`. The two distributions should not be installed in
+  the same environment.
+- Advance the default ClickHouse native protocol revision to `54497` while
+  retaining negotiation with older servers. Add support for Replicated and
+  Nullable Sparse columns and Native String size streams at revision `54492`.
 - Support `INSERT … RETURNING` with separately uploaded Native blocks at
   negotiated revision `54495` or above. `execute()` and `executemany()` expose
   the returned rows, column metadata, and returned-row count. Plain INSERT
   counts and `AggregateFunction` state coverage are unchanged.
+- Add query cancellation to connections and cursors, and expose server profile
+  events through `Connection.last_query`. Reuse a connection after a complete
+  server SQL error when the protocol stream is still usable.
+- Publish connections as ready only after the native handshake completes.
+  `Connection.ping()` checks an existing connection with the native Ping/Pong
+  exchange, without executing SQL or reconnecting.
 
 ## 0.4
 
