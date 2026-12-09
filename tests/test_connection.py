@@ -242,7 +242,7 @@ async def test_refresh_reconnects_wire_dead_connection_inv_s7():
 
     await conn._refresh()
 
-    conn._connection.disconnect.assert_awaited_once()
+    conn._connection.disconnect.assert_not_awaited()
     conn._connection.connect.assert_awaited_once()
 
 

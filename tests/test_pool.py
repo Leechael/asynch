@@ -9,7 +9,7 @@ from asynch.errors import AsynchPoolError, NetworkError
 from asynch.pool import Pool
 from asynch.proto import constants
 from asynch.proto.connection import METRICS_ENV
-from asynch.proto.streams.buffered import BufferedWriter
+from asynch.proto.streams.buffered import BufferedReader, BufferedWriter
 
 
 def _get_pool_size(pool: Pool) -> int:
@@ -348,8 +348,9 @@ async def test_cancelled_checkout_releases_its_connection_reservation():
 async def test_cancelled_checkout_aborts_connection_during_idle_ping():
     pool = Pool(minsize=0, maxsize=1, pool_recycle=0)
     stale, stream = _connection_with_stream(None)
-    stale._connection.reader = Mock()
-    stale._connection.reader.reader.at_eof.return_value = False
+    stale._connection._loop = asyncio.get_running_loop()
+    stale._connection.reader = BufferedReader(asyncio.StreamReader())
+    stream.is_closing.return_value = False
     pool._return_free_connection(stale)
     writing_ping = asyncio.Event()
 

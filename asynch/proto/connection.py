@@ -16,7 +16,9 @@ from weakref import ReferenceType, ref
 
 from asynch.errors import (
     ErrorCode,
+    InterfaceError,
     NetworkError,
+    OperationalError,
     PartiallyConsumedQueryError,
     ProgrammingError,
     ServerException,
@@ -498,6 +500,7 @@ class Connection:
         self.tcp_keepalive = tcp_keepalive
         self.disable_reconnect = disable_reconnect
         self._lock = asyncio.Lock()
+        self._connect_attempt: Optional[asyncio.Task] = None
         # Event loop this connection's streams belong to. Set on connect,
         # cleared on reset; force_connect uses it to detect cross-loop reuse.
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -748,7 +751,9 @@ class Connection:
         elif packet_type == ServerPacket.EXCEPTION:
             raise await self.read_exception()
         else:
-            await self.disconnect()
+            # Managed handshakes abort without waiting for an invalid peer to close.
+            if self._connect_attempt is not asyncio.current_task():
+                await self.disconnect()
             message = self.unexpected_packet_message("Hello or Exception", packet_type)
             raise UnexpectedPacketFromServerError(message)
 
@@ -804,53 +809,112 @@ class Connection:
             tcp_keepalive = 0x10
             sock.setsockopt(socket.IPPROTO_TCP, tcp_keepalive, interval_sec)
 
+    def _check_ping_ready(self) -> None:
+        owner = self._loop
+        if owner is not None and owner is not asyncio.get_running_loop():
+            if not owner.is_closed():
+                raise InterfaceError("Cannot ping a connection owned by another event loop")
+            self._connect_attempt = None
+            self.reset_state()
+            raise NetworkError("Cannot ping a connection whose event loop is closed")
+        if self.is_query_executing:
+            raise PartiallyConsumedQueryError()
+        if not self.connected or owner is None:
+            raise NetworkError("Cannot ping a connection that is not ready")
+
+    async def check_ping(self) -> None:
+        """Check an existing session without opening or replacing it."""
+        self._check_ping_ready()
+        writer = self.writer
+        self._refresh_lock_for_running_loop()
+        async with self._lock:
+            self._check_ping_ready()
+            if self.writer is not writer:
+                raise NetworkError("Connection changed before Ping")
+            try:
+                await self._ping_transport()
+            except UnexpectedPacketFromServerError as exc:
+                raise NetworkError(exc.message) from exc
+
     async def ping(self) -> bool:
+        """Probe for query setup, which already holds the connection lock."""
         if self.is_query_executing:
             logger.debug("Cannot ping %s while a query is executing", self)
             return False
+        try:
+            await self._ping_transport()
+        except (NetworkError, SocketTimeoutError) as exc:
+            logger.debug("Ping failed", exc_info=exc)
+            return False
+        return True
+
+    async def _ping_transport(self) -> None:
+        reader, writer = self.reader, self.writer
+        if not self.connected or reader is None or writer is None:
+            raise NetworkError("Cannot ping a connection that is not ready")
+
+        def check_transport():
+            if self.writer is not writer:
+                raise NetworkError("Connection changed during Ping")
 
         async def exchange_ping():
-            await self.writer.write_varint(ClientPacket.PING)
-            await self.writer.flush()
-            packet_type = await self.reader.read_varint()
-            while packet_type == ServerPacket.PROGRESS:
+            check_transport()
+            await writer.write_varint(ClientPacket.PING)
+            check_transport()
+            await writer.flush()
+            while True:
+                check_transport()
+                packet_type = await reader.read_varint()
+                if packet_type != ServerPacket.PROGRESS:
+                    return packet_type
+                check_transport()
                 await self.receive_progress()
-                packet_type = await self.reader.read_varint()
-            return packet_type
 
+        exchange = None
+        succeeded = False
         try:
-            if self.reader.reader.at_eof():
-                logger.debug("%s at EOF", self.reader)
-                await self.disconnect()
-                return False
+            read_error = reader.reader.exception()
+            if read_error is not None:
+                raise read_error
+            if reader.reader.at_eof():
+                raise EOFError("Socket reached EOF before Ping")
+            if writer.writer is None or writer.writer.is_closing():
+                raise ConnectionError("Socket is closed before Ping")
+            if self.sync_request_timeout is not None and self.sync_request_timeout <= 0:
+                raise asyncio.TimeoutError
 
-            packet_type = await asyncio.wait_for(exchange_ping(), timeout=self.sync_request_timeout)
+            exchange = asyncio.create_task(exchange_ping())
+            # wait_for() can swallow caller cancellation when Pong arrives in
+            # the same loop turn on older Python versions.
+            done, _ = await asyncio.wait((exchange,), timeout=self.sync_request_timeout)
+            if not done:
+                raise asyncio.TimeoutError
+            packet_type = exchange.result()
+            check_transport()
             if packet_type != ServerPacket.PONG:
                 msg = self.unexpected_packet_message("Pong", packet_type)
                 raise UnexpectedPacketFromServerError(msg)
-            return True
-        except AttributeError:
-            logger.debug("The connection %s is not open", self)
-        except IndexError as e:
-            logger.debug(
-                "Ping package smaller than expected or empty. "
-                "There may be connection or network problems - "
-                "we believe that the connection is incorrect.",
-                exc_info=e,
-            )
-        except (asyncio.TimeoutError, SocketTimeoutError) as e:
-            logger.debug("Ping timed out", exc_info=e)
-            self.terminate()
-        except asyncio.CancelledError:
-            self.terminate()
-            raise
-        except (ConnectionError, OSError, RuntimeError) as e:
-            # If raised RuntimeError with "TCPTransport the handler is closed" - just returning false,
-            # because this is a connection loss case
-            if isinstance(e, RuntimeError) and "TCPTransport closed=True" not in str(e):
-                raise e
-            logger.debug("Socket closed", exc_info=e)
-        return False
+            succeeded = True
+        except asyncio.TimeoutError as exc:
+            raise SocketTimeoutError("Socket timed out during Ping") from exc
+        except (EOFError, OSError, OperationalError, IndexError) as exc:
+            if isinstance(exc, (NetworkError, SocketTimeoutError)):
+                raise
+            raise NetworkError(f"Ping failed: {exc}") from exc
+        except RuntimeError as exc:
+            # uvloop reports writes to a closed transport as RuntimeError.
+            if "TCPTransport closed=True" not in str(exc):
+                raise
+            raise NetworkError(f"Ping failed: {exc}") from exc
+        finally:
+            if not succeeded and self.writer is writer:
+                self.terminate()
+            if exchange is not None:
+                if not exchange.done():
+                    exchange.cancel()
+                    await asyncio.gather(exchange, return_exceptions=True)
+                elif not exchange.cancelled():
+                    exchange.exception()
 
     async def receive_data(self, raw=False, metrics_baseline=None):
         revision = self.server_info.used_revision
@@ -1348,8 +1412,8 @@ class Connection:
             self._metrics_query_sent_at = perf_counter()
 
     async def _init_connection(self, host: str, port: int):
+        attempt = self._connect_attempt
         self.host, self.port = host, port
-        self._loop = asyncio.get_running_loop()
         ssl_context = self._get_ssl_context()
         server_hostname = self.server_hostname or host if ssl_context else None
         reader, writer = await asyncio.open_connection(
@@ -1358,7 +1422,14 @@ class Connection:
             ssl=ssl_context,
             server_hostname=server_hostname,
         )
-        self.writer = BufferedWriter(writer, self.buffer_size, timeout=self.send_receive_timeout)
+        buffered_writer = BufferedWriter(
+            writer, self.buffer_size, timeout=self.send_receive_timeout
+        )
+        if self._connect_attempt is not attempt:
+            self._abort_transport(buffered_writer)
+            raise asyncio.CancelledError
+        self.writer = buffered_writer
+        self._loop = asyncio.get_running_loop()
         sock = writer.get_extra_info("socket")
         if sock is not None:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1373,11 +1444,14 @@ class Connection:
         self.block_reader_raw = BlockReader(self.reader, self.writer, self.context)
         self.block_writer = self.get_block_writer()
 
-        self.connected = True
         await self.send_hello()
+        if self._connect_attempt is not attempt:
+            raise asyncio.CancelledError
         await self.receive_hello()
         if self.server_info.used_revision >= constants.DBMS_MIN_PROTOCOL_VERSION_WITH_ADDENDUM:
             await self.send_addendum()
+        if attempt is None:
+            self.connected = True
 
     def reset_state(self):
         self.writer = None
@@ -1390,6 +1464,7 @@ class Connection:
 
         self.client_trace_context = None
         self.server_info = None
+        self.context.server_info = None
 
         self._cancel_target = None
         self.is_query_executing = False
@@ -1406,12 +1481,19 @@ class Connection:
             logger.debug("Could not abort socket", exc_info=exc)
 
     def terminate(self):
+        attempt = self._connect_attempt
+        self._connect_attempt = None
         try:
             self._abort_transport(self.writer)
+            if attempt is not None:
+                attempt.cancel()
         finally:
             self.reset_state()
 
     async def disconnect(self, timeout: Optional[float] = None):
+        if self._connect_attempt is not None:
+            self.terminate()
+            return
         if self.writer is None:
             if self.connected:
                 self.reset_state()
@@ -1436,6 +1518,45 @@ class Connection:
         else:
             self.reset_state()
 
+    async def _connect_with_timeout(self, host: str, port: int):
+        if self.connect_timeout is not None and self.connect_timeout <= 0:
+            self.terminate()
+            raise asyncio.TimeoutError
+
+        async def handshake():
+            # An eager task factory can run the handshake before create_task returns.
+            self._connect_attempt = asyncio.current_task()
+            return await self._init_connection(host, port)
+
+        attempt = self._connect_attempt = asyncio.create_task(handshake())
+        try:
+            # Unlike wait_for() on Python 3.9/3.10, wait() cannot swallow cancellation
+            # of this caller if the handshake also finishes in the same loop turn.
+            done, _ = await asyncio.wait((attempt,), timeout=self.connect_timeout)
+            if self._connect_attempt is not attempt:
+                raise asyncio.CancelledError
+            if not done:
+                raise asyncio.TimeoutError
+            result = attempt.result()
+        except BaseException:
+            if self._connect_attempt is attempt:
+                self.terminate()
+            if not attempt.done():
+                await asyncio.gather(attempt, return_exceptions=True)
+            elif not attempt.cancelled():
+                attempt.exception()
+            raise
+        self._connect_attempt = None
+        self.connected = True
+        return result
+
+    async def ensure_connected(self):
+        """Open a connection without racing query setup or replacing a ready session."""
+        self._refresh_lock_for_running_loop()
+        async with self._lock:
+            if not self.connected:
+                await self.connect()
+
     async def connect(self):
         if self.connected:
             await self.disconnect()
@@ -1444,19 +1565,10 @@ class Connection:
         for host, port in self.hosts:
             logger.debug("Connecting to %s:%s", host, port)
             try:
-                return await asyncio.wait_for(
-                    self._init_connection(host, port), timeout=self.connect_timeout
-                )
-            except asyncio.CancelledError:
-                self.terminate()
-                raise
+                return await self._connect_with_timeout(host, port)
             except (asyncio.TimeoutError, SocketTimeoutError, OSError, ConnectionError) as e:
                 err = e
-                self.terminate()
                 logger.warning("Failed to connect to %s:%s", host, port, exc_info=True)
-            except (Exception, KeyboardInterrupt):
-                self.terminate()
-                raise
         if err is not None:
             if isinstance(err, SocketTimeoutError):
                 raise err
@@ -1691,24 +1803,34 @@ class Connection:
             if self.is_query_executing:
                 raise PartiallyConsumedQueryError()
 
-            self.make_query_settings(settings)
+            writer = self.writer
+            try:
+                self.make_query_settings(settings)
 
-            if not self.connected:
-                await self.connect()
+                if not self.connected:
+                    await self.connect()
 
-            elif not self._on_running_loop():
-                if self.disable_reconnect:
-                    raise NetworkError(
-                        "Connection is bound to a different event loop, reconnect is disabled."
-                    )
-                logger.info("Connection belongs to a closed event loop, reconnecting.")
-                await self.connect()
+                elif not self._on_running_loop():
+                    if self.disable_reconnect:
+                        raise NetworkError(
+                            "Connection is bound to a different event loop, reconnect is disabled."
+                        )
+                    logger.info("Connection belongs to a closed event loop, reconnecting.")
+                    await self.connect()
 
-            elif not await self.ping():
-                if self.disable_reconnect:
-                    raise NetworkError("Connection was closed, reconnect is disabled.")
-                logger.info("Connection was closed, reconnecting.")
-                await self.connect()
+                elif not await self.ping():
+                    if self.disable_reconnect:
+                        raise NetworkError("Connection was closed, reconnect is disabled.")
+                    logger.info("Connection was closed, reconnecting.")
+                    await self.connect()
+            except (asyncio.CancelledError, SocketTimeoutError):
+                if writer is not None and self.writer is writer:
+                    self.terminate()
+                raise
+            except (Exception, KeyboardInterrupt):
+                if writer is not None and self.writer is writer:
+                    await self.disconnect()
+                raise
 
             # The server announces a session timezone for the statement it
             # applies to and never withdraws it, so the announcement cannot be

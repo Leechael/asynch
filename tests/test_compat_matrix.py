@@ -48,6 +48,7 @@ async def test_matrix_negotiates_expected_protocol_revision(config):
 
     for requested, override in attempts:
         async with Connection(dsn=config.dsn, **override) as conn:
+            assert await conn.ping() is None
             assert await execute(conn, "SELECT 1") == [(1,)]
             server_info = conn._connection.server_info
 
@@ -196,5 +197,6 @@ async def test_real_tls_handshake():
         pytest.skip("TLS smoke is only enabled by the dedicated CI job")
 
     async with Connection(dsn=dsn, compression="lz4") as conn:
+        assert await conn.ping() is None
         async with conn.cursor() as cursor:
             assert await cursor.execute("SELECT 1") == 1

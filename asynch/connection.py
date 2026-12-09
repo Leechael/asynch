@@ -2,7 +2,7 @@ from types import MappingProxyType
 from typing import Optional
 
 from asynch.cursors import Cursor
-from asynch.errors import NetworkError, NotSupportedError
+from asynch.errors import NetworkError, NotSupportedError, SocketTimeoutError
 from asynch.proto import constants
 from asynch.proto.connection import Connection as ProtoConnection
 from asynch.proto.models.enums import ConnectionStatus
@@ -197,7 +197,7 @@ class Connection:
     async def connect(self) -> None:
         if self.connected:
             return
-        await self._connection.connect()
+        await self._connection.ensure_connected()
         self._opened = True
         if self._closed:
             self._closed = False
@@ -222,15 +222,14 @@ class Connection:
         return cursor_cls(self, echo or self.echo)
 
     async def ping(self) -> None:
-        """Check the connection liveliness.
+        """Send a native Ping on an already open, idle connection.
 
-        :raises NetworkError: if ping() has failed
-        :return: None
+        Never open or reconnect the connection. Raise ``NetworkError`` for an
+        unavailable connection, ``SocketTimeoutError`` on timeout,
+        ``PartiallyConsumedQueryError`` for an active query, or ``InterfaceError``
+        for a connection owned by another live event loop.
         """
-
-        if not await self._connection.ping():
-            msg = f"Ping has failed for {self}"
-            raise NetworkError(msg)
+        await self._connection.check_ping()
 
     async def cancel(self) -> bool:
         """Send CANCEL for the current query from another task on the same loop.
@@ -266,8 +265,8 @@ class Connection:
 
         try:
             await self.ping()
-        except NetworkError:
-            await self._connection.disconnect()
+        except (NetworkError, SocketTimeoutError):
+            # Ping already fenced a failed transport. Do not close a replacement.
             await self.connect()
 
     async def rollback(self):
